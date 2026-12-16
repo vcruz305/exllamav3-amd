@@ -37,6 +37,10 @@ CACHE = os.environ.get("CACHE", "")       # empty = bench_mtp.py's default cache
 env = os.environ.copy()
 env.setdefault("EXL3_MOE_CFG", "2")
 env.setdefault("EXL3_HIP_PREFILL_MIN_ROWS", "2")
+# Phase S production shape (device-bound decode; explicit overrides still win)
+env.setdefault("EXL3_HIP_MOE_GROUPED", "1")
+env.setdefault("EXL3_HIP_GROUPED_MOE_PREFILL", "1")
+env.setdefault("EXL3_BLOCK_GRAPH", "1")
 
 args = ["-n", str(N), "-ndt", NDT, "-g"]
 if MODEL:
@@ -48,9 +52,10 @@ if DDS:
 cfg = f"ndt={NDT} " + (f"dynamic dc={DC}" if DDS else "static")
 
 rates, accs = [], []
-print(f"CONFIG {cfg}  ntok={N}  label={LABEL or '-'}")
-print(f"{'tok/s':>8} {'accept':>8}  prompt")
-print("-" * 78)
+print(f"CONFIG {cfg}  ntok={N}  label={LABEL or '-'}  bg_graph={os.environ.get('EXL3_BLOCK_GRAPH')}"
+      f"  grouped={os.environ.get('EXL3_HIP_MOE_GROUPED')}  dflash2={os.environ.get('DRAFTER', '-')}", flush=True)
+print(f"{'tok/s':>8} {'accept':>8}  prompt", flush=True)
+print("-" * 78, flush=True)
 for p in PROMPTS:
     # The interpreter running this sweep, not a hardcoded .venv: lets one tree bench any venv
     # (e.g. the ROCm 10.1 side-by-side). The script path avoids the untracked root symlink.
@@ -62,8 +67,9 @@ for p in PROMPTS:
     a = re.search(r"acceptance=([0-9.]+)%", out)
     if m:
         rates.append(float(m.group(1)))
-        accs.append(float(a.group(1)) if a else 0.0)
-        print(f"{rates[-1]:>8.2f} {accs[-1]:>7.1f}%  {p[:56]}", flush=True)
+        accs.append(float(a.group(1)) if a else None)
+        acc_txt = f"{accs[-1]:>7.1f}%" if accs[-1] is not None else "    n/a"
+        print(f"{rates[-1]:>8.2f} {acc_txt}  {p[:56]}", flush=True)
     else:
         print(f"{'FAIL':>8} {'':>8}  {p[:56]}", flush=True)
         err = re.search(r"(Error|Traceback|Insufficient).{0,120}", out, re.S)
@@ -71,17 +77,18 @@ for p in PROMPTS:
             print(f"         {err.group(0)[:120]!r}", flush=True)
 
 if rates:
-    print("-" * 78)
+    print("-" * 78, flush=True)
     print(f"mean   {statistics.mean(rates):.2f} tok/s   "
           f"median {statistics.median(rates):.2f}   "
-          f"min {min(rates):.2f}   max {max(rates):.2f}")
-    print(f"mean acceptance {statistics.mean(accs):.1f}%")
+          f"min {min(rates):.2f}   max {max(rates):.2f}", flush=True)
+    valid_acc = [x for x in accs if x is not None]
+    print("mean acceptance " + (f"{statistics.mean(valid_acc):.1f}%" if valid_acc else "n/a"), flush=True)
     print("SWEEPJSON " + json.dumps({
         "label": LABEL, "cfg": cfg, "ndt": NDT, "dc": (DC if DDS else None),
         "dds": DDS, "ntok": N, "n": len(rates),
         "mean": round(statistics.mean(rates), 2),
         "median": round(statistics.median(rates), 2),
         "min": min(rates), "max": max(rates),
-        "mean_acc": round(statistics.mean(accs), 1),
+        "mean_acc": round(statistics.mean(valid_acc), 1) if valid_acc else None,
         "rates": rates, "accs": accs,
     }))

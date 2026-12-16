@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # A/B one env knob end to end. Usage: ab.sh LABEL "ENV=val ..." [bench args...]
 # Writes /tmp/ab_LABEL.raw on the remote box; prints tok/s + acceptance + first 60 chars of output.
 set -u

@@ -10,6 +10,11 @@
 // so each slot is computed exactly once, by the launch compiled for its K. The GEMV body, the
 // Hadamard stages, the activation and the weighted reduce are the same code the K3 path uses.
 //
+// Shapes are runtime: top_k, hidden and the intermediate width come from the host entry, so the
+// same kernels serve the FN shapes (hidden 2560, inter 640/768, top-10) and the Qwen4 shapes
+// (hidden 2048, inter 512, top-8). The host entries check hidden % 128 == 0 and
+// intermediate % 128 == 0 (Hadamard row width; the GEMV body needs % 16).
+//
 // One translation unit per bitrate (exl3_gemv_moe_mk_k<K>.cu) keeps compile time parallel.
 
 #if defined(USE_ROCM)
@@ -20,12 +25,13 @@
 // Must match exl3_gemv.cu
 #define EXL3_MOE_MK_PREFILL_MAX_ROWS 2048
 #define EXL3_MOE_MK_PREFILL_ROWS_PER_CHUNK 16
-#define EXL3_MOE_MK_TOP_K 10
-#define EXL3_MOE_MK_PREFILL_CHUNKS_PER_EXPERT \
-    (EXL3_MOE_MK_PREFILL_MAX_ROWS * EXL3_MOE_MK_TOP_K / EXL3_MOE_MK_PREFILL_ROWS_PER_CHUNK)
+// top_k is runtime (MoeMkGemvArgs.top_k): the FN host entries pass 10 (the old compile-time
+// EXL3_MOE_MK_TOP_K), the Qwen4 entries pass 8. Prefill chunk ids run 0..(MAX_ROWS/ROWS_PER_CHUNK)
+// per expert, so expert_chunk = expert * (128 * top_k) + chunk and the workspace must cover
+// experts * 128 * top_k slots.
 
 #define EXL3_MOE_MK_MIN_BITS 3
-#define EXL3_MOE_MK_MAX_BITS 7
+#define EXL3_MOE_MK_MAX_BITS 8
 
 struct MoeMkGemvArgs
 {
@@ -45,7 +51,8 @@ struct MoeMkGemvArgs
     int size_k;
     int size_n;
     int experts;
-    int assignments;
+    int assignments;                   // rows * top_k (decode matrix index: projection * assignments + slot)
+    int top_k;                         // routing slots per row (prefill chunk decomposition)
     // exactly one launch per projection set zeroes the rows of absent experts
     int zero_owner;
 };
@@ -59,6 +66,7 @@ EXL3_MOE_MK_DECL(4)
 EXL3_MOE_MK_DECL(5)
 EXL3_MOE_MK_DECL(6)
 EXL3_MOE_MK_DECL(7)
+EXL3_MOE_MK_DECL(8)
 #undef EXL3_MOE_MK_DECL
 
 inline bool exl3_moe_mk_gemv(int K, const MoeMkGemvArgs& a, bool prefill, bool two_projections,
@@ -71,6 +79,7 @@ inline bool exl3_moe_mk_gemv(int K, const MoeMkGemvArgs& a, bool prefill, bool t
         case 5: exl3_moe_mk_gemv_k5(a, prefill, two_projections, cfg, grid, stream); return true;
         case 6: exl3_moe_mk_gemv_k6(a, prefill, two_projections, cfg, grid, stream); return true;
         case 7: exl3_moe_mk_gemv_k7(a, prefill, two_projections, cfg, grid, stream); return true;
+        case 8: exl3_moe_mk_gemv_k8(a, prefill, two_projections, cfg, grid, stream); return true;
         default: return false;
     }
 }

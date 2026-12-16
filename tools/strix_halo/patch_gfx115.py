@@ -78,10 +78,18 @@ using HipFp32x8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 # the file reads consistently (there are several).
 s = mma.read_text()
 raw = "#if defined(__gfx1200__) || defined(__gfx1201__)"
-if raw in s:
-    s = s.replace(raw, "#if defined(EXL3_HIP_WMMA_GFX12)")
-    mma.write_text(s)
-    print(f"  OK: normalized {raw!r} -> EXL3_HIP_WMMA_GFX12 in hip_mma.cuh")
+# The define guard that ACTIVATES EXL3_HIP_WMMA_GFX12 must keep its raw arch
+# macros; normalizing it too made the macro self-referential and silently
+# compiled the gfx12 WMMA path to a no-op on gfx1200/1201 (latent bug, found
+# 2026-12-11). Protect it before the blanket replace.
+define_guard = raw + "\n    #define EXL3_HIP_WMMA_GFX12 1"
+s2 = s.replace(define_guard, "@@KEEP_DEFINE_GUARD@@")
+if raw in s2:
+    s2 = s2.replace(raw, "#if defined(EXL3_HIP_WMMA_GFX12)")
+s2 = s2.replace("@@KEEP_DEFINE_GUARD@@", define_guard)
+if s2 != s:
+    mma.write_text(s2)
+    print(f"  OK: normalized {raw!r} -> EXL3_HIP_WMMA_GFX12 in hip_mma.cuh (define guard preserved)")
     changed.append(str(mma))
 
 # Append the gfx11.5 implementation just before the generic mma_ab_h_hip dispatcher.

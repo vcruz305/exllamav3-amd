@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # Gate for the register-resident GDN recurrent kernel: bit-identity vs the previous .so
 # (PPL exact, greedy identical w/o MTP), then speed (isolated verify forward at R=1/4, six-prompt).
 set -u

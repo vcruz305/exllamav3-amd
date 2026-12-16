@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # int8 gr_mix: e2e A/B then PPL. Log: /tmp/batch3.log
 set -u
 cd ~/exllamav3-amd && source tools/strix_halo/env.sh >/dev/null 2>&1

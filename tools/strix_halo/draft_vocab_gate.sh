@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # Gate for the default reduced-vocab MTP draft head (EXL3_MTP_DRAFT_VOCAB=98304, no env set):
 # six-prompt both packs at the default, batched throughput (bsz>1 through the sliced head),
 # and a recipe-style sampled run.

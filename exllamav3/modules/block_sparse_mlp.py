@@ -21,6 +21,7 @@ from .block_sparse_mlp_routing import (
     RoutingCFG, ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP,
     routing_std, routing_std_bias, routing_ds3, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
     _HIP_ROUTER_HIDDEN, _HIP_ROUTER_EXPERTS, _HIP_ROUTER_TOP_K,
+    _HIP_ROUTER_QWEN4_HIDDEN, _HIP_ROUTER_QWEN4_EXPERTS, _HIP_ROUTER_QWEN4_TOP_K,
     _HIP_GROUPED_MAX_ROWS, _HIP_PREFILL_MIN_ROWS, _HIP_PREFILL_MAX_ROWS, _HIP_PREFILL_MAX_EXPERT_ROWS,
     _hip_grouped_rows_eligible, _hip_prefill_rows_eligible, _prepare_hip_router_gate_t,
 )
@@ -32,6 +33,35 @@ TEMP_ROWS_GRAPH = 32
 # Batched reconstruct tier for the experts above the fused kernel's row capacity at prefill
 # (moe_batch_recon.py); EXL3_MOE_BATCH_RECON=0 restores the per-expert reconstruct loop
 BATCH_RECON = os.environ.get("EXL3_MOE_BATCH_RECON", "1") != "0"
+# EXL3_HIP_MOE_GROUPED: the shape-parameterized mixed-K grouped MoE route (exl3_moe_mk) for
+# non-FN shapes. "auto" (default) enables it only for the validated Qwen4-35B-A3B envelope
+# (hidden 2048, inter 512, 256 experts, top-8); "1" enables it for any eligible 128-aligned
+# shape; "0" keeps the dense per-expert loop. The FN shapes keep their own gate below
+# (EXL3_HIP_MOE_MK), untouched.
+def _hip_moe_grouped_mode() -> str:
+    mode = os.environ.get("EXL3_HIP_MOE_GROUPED", "auto").strip().lower()
+    return mode if mode in ("auto", "0", "1") else "auto"
+
+def _hip_moe_grouped_route_ok(mode, hidden_size, intermediate_size_padded, num_experts,
+                              num_experts_per_tok, expert_ks, expert_mul1, expert_mcg,
+                              generic_ok):
+    """EXL3_HIP_MOE_GROUPED route decision (pure-Python seam for the CPU dispatch tests).
+
+    generic_ok carries load_local's mk_shape_ok: device, quantized, gated + silu, dims
+    % 128, interm fp16, act_limit 0, no tp, no lora block, full expert layer, no biases,
+    no trimmed downs, no no_reconstruct. This function adds the knob semantics, the
+    Qwen4 envelope (auto) and the per-expert bitrate eligibility (3..8, mul1, not mcg).
+    """
+    if not generic_ok or mode == "0" or not expert_ks:
+        return False
+    if not all(3 <= k <= 8 for k in expert_ks) or not all(expert_mul1) or any(expert_mcg):
+        return False
+    return mode == "1" or (
+        hidden_size == _HIP_ROUTER_QWEN4_HIDDEN and
+        intermediate_size_padded == 512 and
+        num_experts == _HIP_ROUTER_QWEN4_EXPERTS and
+        num_experts_per_tok == _HIP_ROUTER_QWEN4_TOP_K)
+
 # Row tiles for the fused kernel: experts with more than MTILE_T1 rows run through a 32-row tile
 # instance, more than MTILE_T2 through a 64-row one (32 for the N = 256 shape), each its own
 # launch over its expert range (mul1 codebook only). EXL3_MOE_MTILE=0 keeps the single 16-row
@@ -195,6 +225,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         interm_dtype: torch.dtype = None,
         interm_div: float = 1.0,
         router_type: str = "std",
+        router_dtype: torch.dtype = torch.half,
         routing_gate: Linear | None = None,
         shared_gate: Linear | None = None,
         routed_scaling_factor: float | None = None,
@@ -224,6 +255,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.interm_dtype = interm_dtype
         self.interm_div = interm_div
         self.router_type = router_type
+        # Precision of the logits the top-k selects on (std torch routers): torch.float keeps the
+        # fp32 router projection instead of its fp16 rounding
+        assert router_dtype in (torch.half, torch.float), "router_dtype must be torch.half or torch.float"
+        assert router_dtype == torch.half or router_type in ("std", "std_bias"), \
+            "fp32 router logits are implemented for the std routers"
+        self.router_dtype = router_dtype
         if interm_div != 1.0:
             assert router_type in ("dots", "ds3", "std"), \
                 "interm_div requires a router type that can fold the compensation into the routing weights"
@@ -278,10 +315,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 # source must therefore be filled before deferred loading completes.
                 no_defer_load = bool(
                     torch.version.hip and router_type == "std" and
-                    hidden_size == _HIP_ROUTER_HIDDEN and
-                    num_experts == _HIP_ROUTER_EXPERTS and
-                    num_experts_per_tok == _HIP_ROUTER_TOP_K and
-                    key_per_expert_scale is None and interm_div == 1.0
+                    key_per_expert_scale is None and interm_div == 1.0 and
+                    ((hidden_size == _HIP_ROUTER_HIDDEN and
+                      num_experts == _HIP_ROUTER_EXPERTS and
+                      num_experts_per_tok == _HIP_ROUTER_TOP_K) or
+                     (hidden_size == _HIP_ROUTER_QWEN4_HIDDEN and
+                      num_experts == _HIP_ROUTER_QWEN4_EXPERTS and
+                      num_experts_per_tok == _HIP_ROUTER_QWEN4_TOP_K and
+                      router_dtype == torch.float))
                 ),
             )
             self.register_submodule(self.routing_gate)
@@ -731,6 +772,38 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             print(f" -- {'Mixed-K' if not self.uniform_expert_q else 'Uniform non-K3'} experts in {self.key}: grouped HIP route "
                   f"(gate K {self.hip_mk.gate_ks}, up K {self.hip_mk.up_ks}, down K {self.hip_mk.down_ks})")
 
+        # Qwen4-35B-A3B grouped route: the mk kernels take hidden/intermediate/top_k at
+        # runtime, so the FN envelope above is not the only eligible shape. mk_shape_ok is
+        # the generic eligibility (same conditions as hip_grouped_shape_ok, fixed dims
+        # replaced by % 128); _hip_moe_grouped_route_ok adds the knob, the envelope and the
+        # per-expert bitrate eligibility (see doc/gfx1201-grouped-moe-notes.md).
+        mk_shape_ok = (
+            hip_grouped_device and self.is_quantized and
+            self.gated and self.activation_fn == "silu" and
+            self.hidden_size % 128 == 0 and self.intermediate_size_padded % 128 == 0 and
+            self.interm_dtype == torch.half and
+            self.act_limit == 0 and self.tp_mode is None and not self.hip_grouped_lora_blocked and
+            full_expert_layer and
+            all(l.inner.bias is None for l in self.gates + self.ups + self.downs) and
+            all(not l.trim_padded_out or l.out_features == l.out_features_unpadded for l in self.downs) and
+            not self.config.infer_params.no_reconstruct
+        )
+        if (
+            not self.support_hip_mk and hasattr(ext, "exl3_moe_mk") and
+            _hip_moe_grouped_route_ok(
+                _hip_moe_grouped_mode(), self.hidden_size, self.intermediate_size_padded,
+                self.num_experts, self.num_experts_per_tok,
+                [l.inner.K for l in all_experts],
+                [bool(l.inner.mul1) for l in all_experts],
+                [bool(l.inner.mcg) for l in all_experts],
+                mk_shape_ok)
+        ):
+            self.hip_mk = _build_hip_mk_tables(self.device, self.gates, self.ups, self.downs)
+            self.support_hip_mk = True
+            self.support_hip_mk_prefill = hasattr(ext, "exl3_moe_mk_prefill")
+            print(f" -- Mixed-K experts in {self.key}: grouped HIP route (Qwen4 envelope, "
+                  f"gate K {self.hip_mk.gate_ks}, up K {self.hip_mk.up_ks}, down K {self.hip_mk.down_ks})")
+
         # Make fused modules (only used by the quantized fast paths). Gateless experts have no
         # gate MultiLinear; the up module doubles as a placeholder wherever the fast paths want
         # gate pointer tables (never dereferenced, the gate GEMMs are skipped)
@@ -985,7 +1058,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             else:
                 self.per_expert_scale = (self.per_expert_scale.float() * self.interm_div).to(torch.bfloat16)
 
-        router_logits_bsz1 = torch.empty((1, self.num_experts), dtype = torch.half, device = self.device)
+        # The gfx12 router kernel keeps fp32-logit scores in fp32 (qwen4_moe); the CUDA
+        # routing_std kernel (non-ROCm builds) keeps the half buffer.
+        router_logits_dtype = (
+            torch.float if (torch.version.hip and self.router_dtype == torch.float) else torch.half)
+        router_logits_bsz1 = torch.empty((1, self.num_experts), dtype = router_logits_dtype, device = self.device)
         routing_weights_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.half, device = self.device)
         selected_experts_bsz1 = torch.empty((1, self.num_experts_per_tok), dtype = torch.long, device = self.device)
 
@@ -1006,6 +1083,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             n_group = self.n_group,
             topk_group = self.topk_group,
             per_expert_scale = self.per_expert_scale,
+            logits_dtype = self.router_dtype,
         )
         _prepare_hip_router_gate_t(self.routing_cfg)
 
@@ -1208,6 +1286,33 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.bcast_weights_bsz1 = None
         super().unload()
 
+    def hip_route_capture_safe(self, rows: int) -> bool:
+        # True only when a HIP grouped route (device-side expert counts, no host
+        # readback) covers this row count. The generic fallback branch may
+        # expert_count.tolist() — an unpinned H2D that aborts CUDA graph capture —
+        # so block-graph must decline those shapes up front instead of learning
+        # mid-capture. Mirrors the conjuncts of each grouped branch that are
+        # evaluable from the gate (tensor dtypes that the pre-norm fixes are
+        # assumed to hold); a wrong-true is still caught by the per-key capture
+        # self-disable, so this gate is an optimisation plus a guarantee for the
+        # shapes it does cover.
+        if self.tp_mode is not None or self.act_limit != 0:
+            return False
+        if os.environ.get("EXL3_HIP_GROUPED_MOE", "1") == "0" or \
+                os.environ.get("EXL3_GEMV", "1") == "0":
+            return False
+        if self.support_hip_mk and _hip_grouped_rows_eligible(rows) and \
+                (rows == 1 or os.environ.get("EXL3_HIP_GROUPED_MOE_MULTIROW", "1") != "0"):
+            return True
+        if self.support_hip_mk_prefill and \
+                self.num_local_experts in (None, self.num_experts) and \
+                _hip_prefill_rows_eligible(rows) and \
+                os.environ.get("EXL3_HIP_GROUPED_MOE_PREFILL", "1") != "0":
+            return True
+        if self.support_hip_grouped and _hip_grouped_rows_eligible(rows):
+            return True
+        return False
+
 
     @override
     def forward(
@@ -1390,10 +1495,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         elif (
             self.support_hip_mk and _hip_grouped_rows_eligible(bsz) and
             self.tp_mode is None and self.act_limit == 0 and
-            tuple(y.shape) == (bsz, _HIP_ROUTER_HIDDEN) and y.dtype == torch.half and
-            tuple(selected_experts.shape) == (bsz, _HIP_ROUTER_TOP_K) and
+            tuple(y.shape) == (bsz, self.expert_size) and y.dtype == torch.half and
+            tuple(selected_experts.shape) == (bsz, self.num_experts_per_tok) and
             selected_experts.dtype == torch.long and
-            tuple(routing_weights.shape) == (bsz, _HIP_ROUTER_TOP_K) and
+            tuple(routing_weights.shape) == (bsz, self.num_experts_per_tok) and
             routing_weights.dtype == torch.half and
             y.is_contiguous() and selected_experts.is_contiguous() and routing_weights.is_contiguous() and
             os.environ.get("EXL3_HIP_GROUPED_MOE", "1") != "0" and
@@ -1404,7 +1509,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         ):
             buffers = self.hip_grouped_buffers
             mk = self.hip_mk
-            assignments = bsz * _HIP_ROUTER_TOP_K
+            assignments = bsz * self.num_experts_per_tok
             output = buffers.output[:bsz]
             ext.exl3_moe_mk(
                 y, output, selected_experts, routing_weights,

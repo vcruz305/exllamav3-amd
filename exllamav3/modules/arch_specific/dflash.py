@@ -24,6 +24,7 @@ class DFlashInputLayer(Module):
         qmap: str | None = None,
         key_aux_norms: str | None = None,
         num_aux_norms: int = 0,
+        input_embedding_scale: float = 1.0,
     ):
         super().__init__(config, key, None)
         self.module_name = "DFlashInputLayer"
@@ -33,6 +34,7 @@ class DFlashInputLayer(Module):
         self.target_state_size = target_state_size
         self.out_dtype = out_dtype
         self.native_draft_len = native_draft_len
+        self.input_embedding_scale = input_embedding_scale
 
         self.proj = Linear(
             config = config,
@@ -103,4 +105,8 @@ class DFlashInputLayer(Module):
         else:
             x = self.attached_model().tp_producer.send(x)
             x = self.attached_model().tp_dispatch_master(mp_model_forward_embedding, (x, params))
+        # DFlash2 checkpoints may scale the target-embedding stream before the mask positions
+        # (input_embedding_scale, 1.0 = the DFlash v1 behavior, no-op)
+        if self.input_embedding_scale != 1.0:
+            x = x * self.input_embedding_scale
         return x

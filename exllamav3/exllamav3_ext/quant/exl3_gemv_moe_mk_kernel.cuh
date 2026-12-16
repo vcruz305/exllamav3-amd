@@ -60,8 +60,11 @@ void moe_mk_prefill_kernel(const MoeMkGemvArgs p)
     constexpr bool FP32 = !TWO_PROJECTIONS;
     if (blockIdx.y >= *p.num_chunks) return;
     const int expert_chunk = p.expert_chunks[blockIdx.y];
-    const int expert = expert_chunk / EXL3_MOE_MK_PREFILL_CHUNKS_PER_EXPERT;
-    const int chunk = expert_chunk % EXL3_MOE_MK_PREFILL_CHUNKS_PER_EXPERT;
+    // expert_chunk = expert * cpe + chunk, cpe = 128 * top_k (runtime; the FN entries pass
+    // top_k = 10, reproducing the old compile-time EXL3_MOE_MK_PREFILL_CHUNKS_PER_EXPERT)
+    const int cpe = EXL3_MOE_MK_PREFILL_MAX_ROWS / EXL3_MOE_MK_PREFILL_ROWS_PER_CHUNK * p.top_k;
+    const int expert = expert_chunk / cpe;
+    const int chunk = expert_chunk % cpe;
 
     const int64_t start = p.expert_offsets[expert];
     const int64_t end = p.expert_offsets[expert + 1];

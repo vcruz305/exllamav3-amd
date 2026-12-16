@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # MTP drafter A/B: pinned embedding upload (EXL3_MTP_EMB_PINNED) and vocab-prefix draft head
 # (EXL3_MTP_DRAFT_VOCAB). Six-prompt greedy, production default (NDT=3 DC=0.6 DDS=1), ROCm 7
 # production stack. Interleaved so drift cancels. Output tokens must be identical across configs

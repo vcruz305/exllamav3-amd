@@ -76,7 +76,11 @@ def run_worker(mode):
     log = f"/tmp/int8_parity_worker_{mode}.log"
     for attempt in range(3):
         with open(log, "w") as f:
-            rc = subprocess.call([sys.executable, __file__, "--worker", str(mode)], env=env, stdout=f, stderr=subprocess.STDOUT)
+            try:
+                rc = subprocess.call([sys.executable, __file__, "--worker", str(mode)], env=env,
+                                     stdout=f, stderr=subprocess.STDOUT, timeout=1800)
+            except subprocess.TimeoutExpired:
+                rc = 124   # hung worker must not wedge the driver; rc flows into the FAILED branch below
         txt = open(log).read()
         if rc == 0 and os.path.exists(OUT.format(mode)):
             break

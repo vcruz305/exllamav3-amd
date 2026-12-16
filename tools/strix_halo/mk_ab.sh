@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # Mixed-K vs flat-K A/B on framework2. Sequential, one model resident at a time.
 # Usage: bash tools/strix_halo/mk_ab.sh [ntok]
 set -u

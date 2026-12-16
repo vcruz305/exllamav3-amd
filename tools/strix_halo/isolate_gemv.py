@@ -70,11 +70,11 @@ for idx in (0, 1, 2, len(found) // 2, len(found) - 1):
         scale = y_ref.abs().mean().item() + 1e-9
         rel = d.mean().item() / scale
         flag = "OK" if rel < 0.02 else "** MISMATCH **"
-        if rel >= 0.02:
+        if not rel < 0.02:  # nan-safe: nan >= 0.02 is False too, which would silently skip the NaN delta
             bad += 1
         print(f"  layer{idx} K={K} {inf}x{outf} m={m}: "
               f"max={d.max().item():.5f} mean={d.mean().item():.6f} rel={rel:.3e} {flag}")
-        if rel >= 0.02 and m == 1:
+        if not rel < 0.02 and m == 1:
             print(f"      fast[0,:6]={y_fast[0,:6].tolist()}")
             print(f"      ref [0,:6]={y_ref[0,:6].tolist()}")
 

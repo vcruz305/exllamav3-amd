@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # Does static -ndt 2 beat the -ndt 3 -dds -dc 0.6 production default on the SIX-PROMPT MEAN?
 # A single favourable prompt said yes (47.3 vs 44.7); that is exactly the mistake the recipe
 # warns about, so judge it on the distribution. Log: /tmp/ndt_sweep.log

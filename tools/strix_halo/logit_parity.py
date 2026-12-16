@@ -28,7 +28,8 @@ if MODE == "cmp":
     for r in range(LA.shape[0]):
         la, lb, tgt = LA[r].float(), LB[r].float(), TGT[r]
         d = (la - lb).abs()
-        acc["dsum"] += d.sum().item(); acc["n"] += d.numel(); acc["dmax"] = max(acc["dmax"], d.max().item())
+        acc["dsum"] += d.sum().item(); acc["n"] += d.numel()
+        dm = d.max().item(); acc["dmax"] = max(acc["dmax"], dm) if dm == dm else float("inf")  # nan-safe max: python max() swallows NaN
         acc["p99"].append(torch.quantile(d.flatten()[::97], 0.99).item())   # strided sample
         s = la.topk(2, dim=-1).values; margin = s[:, 0] - s[:, 1]
         f = la.argmax(-1) != lb.argmax(-1)
@@ -39,11 +40,12 @@ if MODE == "cmp":
         del la, lb, d, ka, kb
     kl = torch.cat(acc["kl"]); lsa = torch.cat(acc["lsa"]); lsb = torch.cat(acc["lsb"])
     margin = torch.cat(acc["margin"]); fm = torch.cat(acc["fm"])
+    p99s = acc["p99"]; p99_max = max(p99s) if all(v == v for v in p99s) else float("nan")  # nan-aware max over list
     pa, pb = math.exp(-lsa.mean().item()), math.exp(-lsb.mean().item())
     print(f"A: {a.get('torch')} hip {a.get('hip')}   B: {b.get('torch')} hip {b.get('hip')}")
     print(f"positions: {lsa.numel()}  vocab: {LA.shape[-1]}")
     print(f"PPL  A {pa:.6f}   B {pb:.6f}   delta {pb - pa:+.6f}")
-    print(f"logit |diff|: mean {acc['dsum'] / acc['n']:.4e}  p99 ~{max(acc['p99']):.4e}  max {acc['dmax']:.4e}")
+    print(f"logit |diff|: mean {acc['dsum'] / acc['n']:.4e}  p99 ~{p99_max:.4e}  max {acc['dmax']:.4e}")
     print(f"KL(A||B) per token: mean {kl.mean():.3e}  max {kl.max():.3e}")
     print(f"top-1 flips: {acc['flips']} / {lsa.numel()} ({100 * acc['flips'] / lsa.numel():.3f} %)")
     if acc["flips"]:

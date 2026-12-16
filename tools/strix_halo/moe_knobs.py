@@ -4,7 +4,7 @@ tensors, sweeping the knobs that don't need a kernel rewrite: EXL3_HIP_PREFILL_M
 (prefill vs decode grouped kernel at the MTP row counts) and, via the layer forward, the
 whole MoE block. Prints us/forward per (rows, path)."""
 import os, sys, subprocess
-py = os.path.expanduser("~/exllamav3-amd/.venv/bin/python")
+py = sys.executable
 WORKER = r'''
 import os, sys, torch
 sys.path.insert(0, os.path.expanduser("~/exllamav3-amd"))

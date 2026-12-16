@@ -9,6 +9,9 @@
 #include "hadamard.h"
 #include "hc_mix.cuh"
 #include "activation.cuh"
+// DFlash2 draft-model kernels: compiled for both CUDA and HIP (dflash2.cu hipifies to a
+// dflash2.hip twin like the other kernel sources; nothing here is ROCm-excluded)
+#include "dflash2.cuh"
 
 // CPU expert offload: unconditional — the flag/worker/mul1 symbols are bound in both
 // the CUDA and ROCm branches below.
@@ -397,4 +400,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("ngram_gather_cpu", &ngram_gather_cpu, "ngram_gather_cpu");
     m.def("ngram_dequant", &ngram_dequant, "ngram_dequant");
 #endif
+
+    // DFlash2 draft model (exllamav3/architecture/dflash2.py): grouped dynamic convolution,
+    // greedy selector walk and block top-k over draft logits
+    m.def("dflash2_dynconv", &dflash2_dynconv, py::arg("x"), py::arg("dynamic"),
+          py::arg("base_kernel"), py::arg("output"), py::arg("group_size"), py::arg("accumulate"));
+    m.def("dflash2_selector_walk", &dflash2_selector_walk, py::arg("unary"), py::arg("candidates"),
+          py::arg("gate"), py::arg("pred_codebook"), py::arg("succ_codebook"),
+          py::arg("anchor"), py::arg("out"), py::arg("confidence").none(true) = c10::nullopt);
+    m.def("dflash2_topk", &dflash2_topk, py::arg("logits"), py::arg("vocab_size"),
+          py::arg("scale"), py::arg("softcap"), py::arg("values"), py::arg("indices"));
+    m.attr("HAS_DFLASH2") = true;
 }

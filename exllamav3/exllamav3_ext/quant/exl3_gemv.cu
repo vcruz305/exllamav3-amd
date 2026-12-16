@@ -102,7 +102,8 @@ void moe_had_rows_kernel
     int assignments,
     int width,
     int experts,
-    bool token_input
+    bool token_input,
+    int top_k
 )
 {
     const int matrix = blockIdx.x;
@@ -129,7 +130,7 @@ void moe_had_rows_kernel
     }
 
     const half* scale = reinterpret_cast<const half*>(scale_ptr);
-    const size_t input_row = token_input ? slot / MOE_TOP_K : matrix;
+    const size_t input_row = token_input ? slot / top_k : matrix;
     const size_t input_offset = input_row * width + blockIdx.y * 128;
 
     if constexpr (FP32)
@@ -212,13 +213,14 @@ __global__ void moe_weighted_reduce_kernel
     const int64_t* selected,
     const half* weights,
     float* output,
-    int width
+    int width,
+    int top_k
 )
 {
     const int row = blockIdx.y;
-    rows += (size_t) row * MOE_TOP_K * width;
-    selected += row * MOE_TOP_K;
-    weights += row * MOE_TOP_K;
+    rows += (size_t) row * top_k * width;
+    selected += row * top_k;
+    weights += row * top_k;
     output += (size_t) row * width;
     for (int col = blockIdx.x * blockDim.x + threadIdx.x;
          col < width; col += blockDim.x * gridDim.x)
@@ -228,12 +230,12 @@ __global__ void moe_weighted_reduce_kernel
         unsigned used = 0;
         float sum = 0.0f;
         #pragma unroll
-        for (int rank = 0; rank < MOE_TOP_K; ++rank)
+        for (int rank = 0; rank < top_k; ++rank)
         {
             int best_slot = -1;
             int64_t best_expert = INT64_MAX;
             #pragma unroll
-            for (int slot = 0; slot < MOE_TOP_K; ++slot)
+            for (int slot = 0; slot < top_k; ++slot)
             {
                 const bool available = !(used & (1u << slot));
                 const int64_t expert = selected[slot];
@@ -262,7 +264,8 @@ __global__ void moe_prefill_metadata_kernel
     int* expert_chunks,
     int* num_chunks_out,
     int experts,
-    int assignments
+    int assignments,
+    int top_k
 )
 {
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -283,13 +286,14 @@ __global__ void moe_prefill_metadata_kernel
     const int warp = threadIdx.x >> 5;
     const int nwarps = blockDim.x >> 5;
     int64_t run_off = 0;
+    const int cpe = MOE_PREFILL_MAX_ROWS / MOE_PREFILL_ROWS_PER_CHUNK * top_k;
     int run_chk = 0;
     if (threadIdx.x == 0) expert_offsets[0] = 0;
     for (int base = 0; base < experts; base += blockDim.x)
     {
         const int e = base + threadIdx.x;
         const int64_t count = e < experts ? expert_count[e] : 0;
-        const int nch = (e < experts && count > 0 && count <= MOE_PREFILL_MAX_EXPERT_ROWS)
+        const int nch = (e < experts && count > 0 && count <= MOE_PREFILL_MAX_ROWS * top_k)
             ? (int) ((count + MOE_PREFILL_ROWS_PER_CHUNK - 1) / MOE_PREFILL_ROWS_PER_CHUNK) : 0;
         // inclusive warp scans
         int64_t so = count; int sc = nch;
@@ -310,7 +314,7 @@ __global__ void moe_prefill_metadata_kernel
         {
             expert_offsets[e + 1] = excl_o + count;
             for (int c = 0; c < nch; ++c)
-                expert_chunks[excl_c + c] = e * MOE_PREFILL_CHUNKS_PER_EXPERT + c;
+                expert_chunks[excl_c + c] = e * cpe + c;
         }
         __syncthreads();
         for (int w = 0; w < nwarps; ++w) { run_off += warp_off[w]; run_chk += warp_chk[w]; }
@@ -340,7 +344,8 @@ void moe_prefill_had_rows_kernel
     int width,
     int experts,
     bool token_input,
-    int matrices
+    int matrices,
+    int top_k
 )
 {
     const int slices = width / 128;
@@ -356,7 +361,7 @@ void moe_prefill_had_rows_kernel
     const int64_t* scale_table = projection == 0 ? scale_tables_0 : scale_tables_1;
     const size_t output_offset = (size_t) matrix * width + slice * 128;
     const bool valid_expert = expert >= 0 && expert < experts &&
-        expert_count[expert] <= MOE_PREFILL_MAX_EXPERT_ROWS;
+        expert_count[expert] <= MOE_PREFILL_MAX_ROWS * top_k;
     const int64_t scale_ptr = valid_expert ? scale_table[expert] : 0;
     if (!scale_ptr)
     {
@@ -378,7 +383,7 @@ void moe_prefill_had_rows_kernel
     // one-block-per-slice grid). The slice is per warp here and blockIdx.y is 0 on this
     // 1-D grid, so pass a scale pointer pre-offset to this slice
     const half* scale = reinterpret_cast<const half*>(scale_ptr) + (size_t) slice * 128;
-    const size_t input_row = token_input ? original_slot / MOE_TOP_K : matrix;
+    const size_t input_row = token_input ? original_slot / top_k : matrix;
     const size_t input_offset = input_row * width + slice * 128;
     if constexpr (FP32)
         had_ff_r_128_inner<PRE_SCALE, !PRE_SCALE>
@@ -403,14 +408,15 @@ static void launch_moe_had_rows
 (
     const void* input, void* output, const int64_t* selected, const int64_t* order,
     const int64_t* expert_count, const int64_t* st0, const int64_t* st1,
-    int assignments, int width, int experts, bool token_input, int matrices, cudaStream_t stream
+    int assignments, int width, int experts, bool token_input, int matrices, int top_k,
+    cudaStream_t stream
 )
 {
     const int64_t total = (int64_t) matrices * (width / 128);
     const int blocks = (int) CEIL_DIVIDE(total, (int64_t) MOE_HAD_ROWS_WARPS);
     moe_prefill_had_rows_kernel<PRE_SCALE, FP32><<<blocks, 32 * MOE_HAD_ROWS_WARPS, 0, stream>>>
     (input, output, selected, order, expert_count, st0, st1, assignments, width, experts,
-     token_input, matrices);
+     token_input, matrices, top_k);
 }
 
 template <bool FP32, bool TWO_PROJECTIONS, int CFG>
@@ -491,13 +497,14 @@ __global__ void moe_prefill_weighted_reduce_kernel
     float* output,
     int rows,
     int experts,
-    int width
+    int width,
+    int top_k
 )
 {
     const int row = blockIdx.y;
     if (row >= rows) return;
-    selected += row * MOE_TOP_K;
-    weights += row * MOE_TOP_K;
+    selected += row * top_k;
+    weights += row * top_k;
     output += (size_t) row * width;
     for (int col = blockIdx.x * blockDim.x + threadIdx.x;
          col < width; col += blockDim.x * gridDim.x)
@@ -505,12 +512,12 @@ __global__ void moe_prefill_weighted_reduce_kernel
         unsigned used = 0;
         float sum = 0.0f;
         #pragma unroll
-        for (int rank = 0; rank < MOE_TOP_K; ++rank)
+        for (int rank = 0; rank < top_k; ++rank)
         {
             int best_slot = -1;
             int64_t best_expert = INT64_MAX;
             #pragma unroll
-            for (int slot = 0; slot < MOE_TOP_K; ++slot)
+            for (int slot = 0; slot < top_k; ++slot)
             {
                 const bool available = !(used & (1u << slot));
                 const int64_t expert = selected[slot];
@@ -523,11 +530,11 @@ __global__ void moe_prefill_weighted_reduce_kernel
             }
             used |= 1u << best_slot;
             if (best_expert >= 0 && best_expert < experts &&
-                expert_count[best_expert] <= MOE_PREFILL_MAX_EXPERT_ROWS)
+                expert_count[best_expert] <= MOE_PREFILL_MAX_ROWS * top_k)
             {
-                const int64_t original_slot = (int64_t) row * MOE_TOP_K + best_slot;
+                const int64_t original_slot = (int64_t) row * top_k + best_slot;
                 const int64_t sorted_slot = inverse_order[original_slot];
-                if (sorted_slot >= 0 && sorted_slot < (int64_t) rows * MOE_TOP_K)
+                if (sorted_slot >= 0 && sorted_slot < (int64_t) rows * top_k)
                 {
                     const float weighted = __fmul_rn(
                         sorted_rows[(size_t) sorted_slot * width + col],
@@ -663,7 +670,7 @@ void exl3_moe_gfx12_k3
     dim3 had_gu_grid(2 * assignments, MOE_HIDDEN / 128);
     moe_had_rows_kernel<true, false><<<had_gu_grid, 32, 0, stream>>>
     (A.data_ptr(), gu_had.data_ptr(), selected_ptr, gsuh, usuh,
-     assignments, MOE_HIDDEN, experts, true);
+     assignments, MOE_HIDDEN, experts, true, MOE_TOP_K);
 
     dim3 gu_grid(intermediate / 32, assignments, 2);
     switch (moe_decode_cfg())
@@ -687,7 +694,7 @@ void exl3_moe_gfx12_k3
 
     moe_had_rows_kernel<false, false><<<dim3(2 * assignments, intermediate / 128), 32, 0, stream>>>
     (gu_out.data_ptr(), gu_out.data_ptr(), selected_ptr, gsvh, usvh,
-     assignments, intermediate, experts, false);
+     assignments, intermediate, experts, false, MOE_TOP_K);
 
     const int activation_count = assignments * intermediate;
     const half* gu_ptr = reinterpret_cast<const half*>(gu_out.data_ptr());
@@ -696,7 +703,7 @@ void exl3_moe_gfx12_k3
 
     moe_had_rows_kernel<true, false><<<dim3(assignments, intermediate / 128), 32, 0, stream>>>
     (down_had.data_ptr(), down_had.data_ptr(), selected_ptr, dsuh, dsuh,
-     assignments, intermediate, experts, false);
+     assignments, intermediate, experts, false, MOE_TOP_K);
 
     dim3 down_grid(MOE_HIDDEN / 32, assignments, 1);
     switch (moe_decode_cfg())
@@ -720,11 +727,11 @@ void exl3_moe_gfx12_k3
 
     moe_had_rows_kernel<false, true><<<dim3(assignments, MOE_HIDDEN / 128), 32, 0, stream>>>
     (down_out.data_ptr(), down_out.data_ptr(), selected_ptr, dsvh, dsvh,
-     assignments, MOE_HIDDEN, experts, false);
+     assignments, MOE_HIDDEN, experts, false, MOE_TOP_K);
 
     moe_weighted_reduce_kernel<<<dim3(CEIL_DIVIDE(MOE_HIDDEN, 256), rows), 256, 0, stream>>>
     (reinterpret_cast<const float*>(down_out.data_ptr()), selected_ptr, weights_ptr,
-     reinterpret_cast<float*>(output.data_ptr()), MOE_HIDDEN);
+     reinterpret_cast<float*>(output.data_ptr()), MOE_HIDDEN, MOE_TOP_K);
     cuda_check(hipPeekAtLastError());
 }
 
@@ -855,10 +862,10 @@ void exl3_moe_gfx12_k3_prefill
     cuda_check(hipMemsetAsync(inverse_ptr, 0xff, assignments * sizeof(int64_t), stream));
     moe_prefill_metadata_kernel<<<CEIL_DIVIDE(assignments, 256), 256, 0, stream>>>
     (counts_ptr, order_ptr, offsets_ptr, inverse_ptr, chunks_ptr, chunk_count_ptr,
-     experts, assignments);
+     experts, assignments, MOE_TOP_K);
 
     launch_moe_had_rows<true, false>
-    (A.data_ptr(), gu_had.data_ptr(), selected_ptr, order_ptr, counts_ptr, gsuh, usuh, assignments, MOE_HIDDEN, experts, true, 2 * assignments, stream);
+    (A.data_ptr(), gu_had.data_ptr(), selected_ptr, order_ptr, counts_ptr, gsuh, usuh, assignments, MOE_HIDDEN, experts, true, 2 * assignments, MOE_TOP_K, stream);
 
     // num_chunks is computed on device (no host readback). Two host-side upper
     // bounds are always valid: sum_e ceil(count_e/16) <= ceil(A/16) + experts and
@@ -883,7 +890,7 @@ void exl3_moe_gfx12_k3_prefill
     #undef PREFILL_GU_ARGS
 
     launch_moe_had_rows<false, false>
-    (gu_out.data_ptr(), gu_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, gsvh, usvh, assignments, intermediate, experts, false, 2 * assignments, stream);
+    (gu_out.data_ptr(), gu_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, gsvh, usvh, assignments, intermediate, experts, false, 2 * assignments, MOE_TOP_K, stream);
 
     const int activation_count = assignments * intermediate;
     half* gu_ptr = reinterpret_cast<half*>(gu_out.data_ptr());
@@ -891,7 +898,7 @@ void exl3_moe_gfx12_k3_prefill
     (gu_ptr, gu_ptr + activation_count, gu_ptr, activation_count);
 
     launch_moe_had_rows<true, false>
-    (gu_out.data_ptr(), gu_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, dsuh, dsuh, assignments, intermediate, experts, false, assignments, stream);
+    (gu_out.data_ptr(), gu_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, dsuh, dsuh, assignments, intermediate, experts, false, assignments, MOE_TOP_K, stream);
 
     dim3 down_grid(MOE_HIDDEN / pcols, chunk_slots, 1);
     #define PREFILL_DN_ARGS \
@@ -906,13 +913,13 @@ void exl3_moe_gfx12_k3_prefill
     #undef PREFILL_DN_ARGS
 
     launch_moe_had_rows<false, true>
-    (down_out.data_ptr(), down_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, dsvh, dsvh, assignments, MOE_HIDDEN, experts, false, assignments, stream);
+    (down_out.data_ptr(), down_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, dsvh, dsvh, assignments, MOE_HIDDEN, experts, false, assignments, MOE_TOP_K, stream);
 
     moe_prefill_weighted_reduce_kernel
         <<<dim3(CEIL_DIVIDE(MOE_HIDDEN, 256), rows), 256, 0, stream>>>
     (reinterpret_cast<const float*>(down_out.data_ptr()), selected_ptr, weights_ptr,
      inverse_ptr, counts_ptr, reinterpret_cast<float*>(output.data_ptr()),
-     rows, experts, MOE_HIDDEN);
+     rows, experts, MOE_HIDDEN, MOE_TOP_K);
     cuda_check(hipPeekAtLastError());
 }
 
@@ -936,7 +943,7 @@ void check_ks(const std::vector<int64_t>& ks, const char* name)
     TORCH_CHECK(!ks.empty(), name, " must list at least one bitrate");
     for (int64_t k : ks)
         TORCH_CHECK(k >= EXL3_MOE_MK_MIN_BITS && k <= EXL3_MOE_MK_MAX_BITS,
-                    name, ": unsupported expert bitrate ", k, " (mixed-K grouped path covers 3..7)");
+                    name, ": unsupported expert bitrate ", k, " (mixed-K grouped path covers 3..8)");
 }
 
 std::vector<int64_t> union_ks(const std::vector<int64_t>& a, const std::vector<int64_t>& b)
@@ -994,20 +1001,25 @@ void exl3_moe_mk
                 "exl3_moe_mk requires a WMMA GEMV arch (gfx1200/1201 or gfx1150/1151/1152)");
 
     TORCH_CHECK(A.is_cuda() && A.is_contiguous() && A.dtype() == at::kHalf &&
-                A.dim() == 2 && A.size(1) == MOE_HIDDEN &&
-                A.size(0) >= 1 && A.size(0) <= MOE_MAX_ROWS,
-                "exl3_moe_mk requires contiguous fp16[R, 2560], R=1..16");
+                A.dim() == 2 && A.size(0) >= 1 && A.size(0) <= MOE_MAX_ROWS,
+                "exl3_moe_mk requires contiguous fp16[R, hidden], R=1..16");
     const int rows = A.size(0);
-    const int assignments = rows * MOE_TOP_K;
+    const int hidden = (int) A.size(1);
+    TORCH_CHECK(hidden >= 128 && hidden % 128 == 0,
+                "exl3_moe_mk hidden width must be a multiple of 128");
     TORCH_CHECK(output.device() == A.device() && output.is_contiguous() && output.dtype() == at::kFloat &&
-                output.dim() == 2 && output.size(0) == rows && output.size(1) == MOE_HIDDEN,
-                "exl3_moe_mk output must be contiguous fp32[R, 2560]");
+                output.dim() == 2 && output.size(0) == rows && output.size(1) == hidden,
+                "exl3_moe_mk output must be contiguous fp32[R, hidden]");
     TORCH_CHECK(selected.device() == A.device() && selected.is_contiguous() && selected.dtype() == at::kLong &&
-                selected.dim() == 2 && selected.size(0) == rows && selected.size(1) == MOE_TOP_K,
-                "exl3_moe_mk selected must be contiguous device int64[R, 10]");
+                selected.dim() == 2 && selected.size(0) == rows,
+                "exl3_moe_mk selected must be contiguous device int64[R, top_k]");
+    const int top_k = (int) selected.size(1);
+    TORCH_CHECK(top_k >= 1 && top_k <= 32,
+                "exl3_moe_mk top_k must be 1..32 (weighted-reduce bitmask)");
     TORCH_CHECK(weights.device() == A.device() && weights.is_contiguous() && weights.dtype() == at::kHalf &&
                 weights.sizes() == selected.sizes(),
-                "exl3_moe_mk weights must be contiguous device fp16[R, 10]");
+                "exl3_moe_mk weights must be contiguous device fp16[R, top_k]");
+    const int assignments = rows * top_k;
 
     const int64_t experts = gate_trellis.numel();
     TORCH_CHECK(experts > 0, "exl3_moe_mk requires nonempty expert tables");
@@ -1029,16 +1041,16 @@ void exl3_moe_mk
 
     TORCH_CHECK(down_had.numel() % assignments == 0, "down_had has the wrong shape");
     const int intermediate = down_had.numel() / assignments;
-    TORCH_CHECK(intermediate == 640 || intermediate == 768,
-                "exl3_moe_mk intermediate width must be 640 or 768");
+    TORCH_CHECK(intermediate >= 128 && intermediate % 128 == 0,
+                "exl3_moe_mk intermediate width must be a multiple of 128");
     TORCH_CHECK(gu_had.device() == A.device() && gu_had.is_contiguous() && gu_had.dtype() == at::kHalf &&
-                gu_had.numel() == 2 * assignments * MOE_HIDDEN, "gu_had has the wrong shape");
+                gu_had.numel() == 2 * assignments * hidden, "gu_had has the wrong shape");
     TORCH_CHECK(gu_out.device() == A.device() && gu_out.is_contiguous() && gu_out.dtype() == at::kHalf &&
                 gu_out.numel() == 2 * assignments * intermediate, "gu_out has the wrong shape");
     TORCH_CHECK(down_had.device() == A.device() && down_had.is_contiguous() && down_had.dtype() == at::kHalf,
                 "down_had has the wrong shape");
     TORCH_CHECK(down_out.device() == A.device() && down_out.is_contiguous() && down_out.dtype() == at::kFloat &&
-                down_out.numel() == assignments * MOE_HIDDEN, "down_out has the wrong shape");
+                down_out.numel() == assignments * hidden, "down_out has the wrong shape");
     check_moe_alignment(A, "A");
     check_moe_alignment(output, "output");
     check_moe_alignment(gu_had, "gu_had");
@@ -1063,10 +1075,11 @@ void exl3_moe_mk
 
     const int cfg = moe_decode_cfg();
 
-    dim3 had_gu_grid(2 * assignments, MOE_HIDDEN / 128);
+    dim3 had_gu_grid(2 * assignments, hidden / 128);
+    // first stage is hidden-wide: input-side suh tables only; usvh is inter-wide and reads OOB past 512
     moe_had_rows_kernel<true, false><<<had_gu_grid, 32, 0, stream>>>
     (A.data_ptr(), gu_had.data_ptr(), selected_ptr, gsuh, usuh,
-     assignments, MOE_HIDDEN, experts, true);
+     assignments, hidden, experts, true, top_k);
 
     MoeMkGemvArgs gu = {};
     gu.A = reinterpret_cast<const half*>(gu_had.data_ptr());
@@ -1074,14 +1087,14 @@ void exl3_moe_mk
     gu.B_table_0 = gt; gu.B_table_1 = ut;
     gu.K_table_0 = gK; gu.K_table_1 = uK;
     gu.C = gu_out.data_ptr();
-    gu.size_k = MOE_HIDDEN; gu.size_n = intermediate;
-    gu.experts = (int) experts; gu.assignments = assignments;
+    gu.size_k = hidden; gu.size_n = intermediate;
+    gu.experts = (int) experts; gu.assignments = assignments; gu.top_k = top_k;
     run_mk_stage(union_ks(gate_ks, up_ks), gu, false, true, cfg,
                  dim3(intermediate / 32, assignments, 2), stream);
 
     moe_had_rows_kernel<false, false><<<dim3(2 * assignments, intermediate / 128), 32, 0, stream>>>
     (gu_out.data_ptr(), gu_out.data_ptr(), selected_ptr, gsvh, usvh,
-     assignments, intermediate, experts, false);
+     assignments, intermediate, experts, false, top_k);
 
     const int activation_count = assignments * intermediate;
     const half* gu_ptr = reinterpret_cast<const half*>(gu_out.data_ptr());
@@ -1090,7 +1103,7 @@ void exl3_moe_mk
 
     moe_had_rows_kernel<true, false><<<dim3(assignments, intermediate / 128), 32, 0, stream>>>
     (down_had.data_ptr(), down_had.data_ptr(), selected_ptr, dsuh, dsuh,
-     assignments, intermediate, experts, false);
+     assignments, intermediate, experts, false, top_k);
 
     MoeMkGemvArgs dn = {};
     dn.A = reinterpret_cast<const half*>(down_had.data_ptr());
@@ -1098,17 +1111,17 @@ void exl3_moe_mk
     dn.B_table_0 = dt; dn.B_table_1 = dt;
     dn.K_table_0 = dK; dn.K_table_1 = dK;
     dn.C = down_out.data_ptr();
-    dn.size_k = intermediate; dn.size_n = MOE_HIDDEN;
-    dn.experts = (int) experts; dn.assignments = assignments;
-    run_mk_stage(down_ks, dn, false, false, cfg, dim3(MOE_HIDDEN / 32, assignments, 1), stream);
+    dn.size_k = intermediate; dn.size_n = hidden;
+    dn.experts = (int) experts; dn.assignments = assignments; dn.top_k = top_k;
+    run_mk_stage(down_ks, dn, false, false, cfg, dim3(hidden / 32, assignments, 1), stream);
 
-    moe_had_rows_kernel<false, true><<<dim3(assignments, MOE_HIDDEN / 128), 32, 0, stream>>>
+    moe_had_rows_kernel<false, true><<<dim3(assignments, hidden / 128), 32, 0, stream>>>
     (down_out.data_ptr(), down_out.data_ptr(), selected_ptr, dsvh, dsvh,
-     assignments, MOE_HIDDEN, experts, false);
+     assignments, hidden, experts, false, top_k);
 
-    moe_weighted_reduce_kernel<<<dim3(CEIL_DIVIDE(MOE_HIDDEN, 256), rows), 256, 0, stream>>>
+    moe_weighted_reduce_kernel<<<dim3(CEIL_DIVIDE(hidden, 256), rows), 256, 0, stream>>>
     (reinterpret_cast<const float*>(down_out.data_ptr()), selected_ptr, weights_ptr,
-     reinterpret_cast<float*>(output.data_ptr()), MOE_HIDDEN);
+     reinterpret_cast<float*>(output.data_ptr()), hidden, top_k);
     cuda_check(hipPeekAtLastError());
 }
 
@@ -1152,25 +1165,30 @@ void exl3_moe_mk_prefill
                 "exl3_moe_mk_prefill requires a WMMA GEMV arch (gfx1200/1201 or gfx1150/1151/1152)");
 
     TORCH_CHECK(A.is_cuda() && A.is_contiguous() && A.dtype() == at::kHalf &&
-                A.dim() == 2 && A.size(1) == MOE_HIDDEN &&
-                A.size(0) >= 2 && A.size(0) <= MOE_PREFILL_MAX_ROWS,
-                "exl3_moe_mk_prefill requires contiguous fp16[R, 2560], R=2..2048");
+                A.dim() == 2 && A.size(0) >= 2 && A.size(0) <= MOE_PREFILL_MAX_ROWS,
+                "exl3_moe_mk_prefill requires contiguous fp16[R, hidden], R=2..2048");
     const int rows = A.size(0);
-    const int assignments = rows * MOE_TOP_K;
+    const int hidden = (int) A.size(1);
+    TORCH_CHECK(hidden >= 128 && hidden % 128 == 0,
+                "exl3_moe_mk_prefill hidden width must be a multiple of 128");
     TORCH_CHECK(output.device() == A.device() && output.is_contiguous() &&
                 output.dtype() == at::kFloat && output.dim() == 2 &&
-                output.size(0) == rows && output.size(1) == MOE_HIDDEN,
-                "mk prefill output must be contiguous fp32[R, 2560]");
+                output.size(0) == rows && output.size(1) == hidden,
+                "mk prefill output must be contiguous fp32[R, hidden]");
     TORCH_CHECK(selected.device() == A.device() && selected.is_contiguous() &&
                 selected.dtype() == at::kLong && selected.dim() == 2 &&
-                selected.size(0) == rows && selected.size(1) == MOE_TOP_K,
-                "mk prefill selected must be contiguous device int64[R, 10]");
+                selected.size(0) == rows,
+                "mk prefill selected must be contiguous device int64[R, top_k]");
+    const int top_k = (int) selected.size(1);
+    TORCH_CHECK(top_k >= 1 && top_k <= 32,
+                "mk prefill top_k must be 1..32 (weighted-reduce bitmask)");
     TORCH_CHECK(weights.device() == A.device() && weights.is_contiguous() &&
                 weights.dtype() == at::kHalf && weights.sizes() == selected.sizes(),
-                "mk prefill weights must be contiguous device fp16[R, 10]");
+                "mk prefill weights must be contiguous device fp16[R, top_k]");
+    const int assignments = rows * top_k;
     TORCH_CHECK(order.device() == A.device() && order.is_contiguous() &&
                 order.dtype() == at::kLong && order.dim() == 1 && order.numel() == assignments,
-                "mk prefill order must be contiguous device int64[R * 10]");
+                "mk prefill order must be contiguous device int64[R * top_k]");
 
     const int64_t experts = gate_trellis.numel();
     TORCH_CHECK(experts > 0, "mk prefill requires nonempty expert tables");
@@ -1196,23 +1214,23 @@ void exl3_moe_mk_prefill
 
     TORCH_CHECK(gu_out.numel() % (2 * assignments) == 0, "mk prefill gu_out has the wrong shape");
     const int intermediate = gu_out.numel() / (2 * assignments);
-    TORCH_CHECK(intermediate == 640 || intermediate == 768,
-                "mk prefill intermediate width must be 640 or 768");
+    TORCH_CHECK(intermediate >= 128 && intermediate % 128 == 0,
+                "mk prefill intermediate width must be a multiple of 128");
     TORCH_CHECK(gu_had.device() == A.device() && gu_had.is_contiguous() && gu_had.dtype() == at::kHalf &&
-                gu_had.numel() == 2 * assignments * MOE_HIDDEN, "mk prefill gu_had has the wrong shape");
+                gu_had.numel() == 2 * assignments * hidden, "mk prefill gu_had has the wrong shape");
     TORCH_CHECK(gu_out.device() == A.device() && gu_out.is_contiguous() && gu_out.dtype() == at::kHalf,
                 "mk prefill gu_out has the wrong shape");
     TORCH_CHECK(down_out.device() == A.device() && down_out.is_contiguous() && down_out.dtype() == at::kFloat &&
-                down_out.numel() == assignments * MOE_HIDDEN, "mk prefill down_out has the wrong shape");
+                down_out.numel() == assignments * hidden, "mk prefill down_out has the wrong shape");
     TORCH_CHECK(expert_offsets.device() == A.device() && expert_offsets.is_contiguous() &&
                 expert_offsets.dtype() == at::kLong && expert_offsets.numel() == experts + 1,
                 "mk prefill expert_offsets must be contiguous device int64[E + 1]");
     TORCH_CHECK(inverse_order.device() == A.device() && inverse_order.is_contiguous() &&
                 inverse_order.dtype() == at::kLong && inverse_order.numel() == assignments,
-                "mk prefill inverse_order must be contiguous device int64[R * 10]");
+                "mk prefill inverse_order must be contiguous device int64[R * top_k]");
     TORCH_CHECK(expert_chunks.device() == A.device() && expert_chunks.is_contiguous() &&
                 expert_chunks.dtype() == at::kInt &&
-                expert_chunks.numel() >= experts * MOE_PREFILL_CHUNKS_PER_EXPERT,
+                expert_chunks.numel() >= experts * (MOE_PREFILL_MAX_ROWS / MOE_PREFILL_ROWS_PER_CHUNK * top_k),
                 "mk prefill expert_chunks workspace is too small");
     TORCH_CHECK(chunk_count.device() == A.device() && chunk_count.is_contiguous() &&
                 chunk_count.dtype() == at::kInt && chunk_count.numel() == 1,
@@ -1247,10 +1265,11 @@ void exl3_moe_mk_prefill
     cuda_check(hipMemsetAsync(inverse_ptr, 0xff, assignments * sizeof(int64_t), stream));
     moe_prefill_metadata_kernel<<<CEIL_DIVIDE(assignments, 256), 256, 0, stream>>>
     (counts_ptr, order_ptr, offsets_ptr, inverse_ptr, chunks_ptr, chunk_count_ptr,
-     experts, assignments);
+     experts, assignments, top_k);
 
+    // first stage is hidden-wide: input-side suh tables only; usvh is inter-wide and reads OOB past 512
     launch_moe_had_rows<true, false>
-    (A.data_ptr(), gu_had.data_ptr(), selected_ptr, order_ptr, counts_ptr, gsuh, usuh, assignments, MOE_HIDDEN, experts, true, 2 * assignments, stream);
+    (A.data_ptr(), gu_had.data_ptr(), selected_ptr, order_ptr, counts_ptr, gsuh, usuh, assignments, hidden, experts, true, 2 * assignments, top_k, stream);
 
     const int chunk_slots = std::min(
         CEIL_DIVIDE(assignments, MOE_PREFILL_ROWS_PER_CHUNK) + (int) experts, assignments);
@@ -1263,13 +1282,13 @@ void exl3_moe_mk_prefill
     gu.B_table_0 = gt; gu.B_table_1 = ut;
     gu.K_table_0 = gK; gu.K_table_1 = uK;
     gu.C = gu_out.data_ptr();
-    gu.size_k = MOE_HIDDEN; gu.size_n = intermediate;
-    gu.experts = (int) experts; gu.assignments = assignments;
+    gu.size_k = hidden; gu.size_n = intermediate;
+    gu.experts = (int) experts; gu.assignments = assignments; gu.top_k = top_k;
     run_mk_stage(union_ks(gate_ks, up_ks), gu, true, true, pcfg,
                  dim3(intermediate / pcols, chunk_slots, 2), stream);
 
     launch_moe_had_rows<false, false>
-    (gu_out.data_ptr(), gu_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, gsvh, usvh, assignments, intermediate, experts, false, 2 * assignments, stream);
+    (gu_out.data_ptr(), gu_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, gsvh, usvh, assignments, intermediate, experts, false, 2 * assignments, top_k, stream);
 
     const int activation_count = assignments * intermediate;
     half* gu_ptr = reinterpret_cast<half*>(gu_out.data_ptr());
@@ -1277,7 +1296,7 @@ void exl3_moe_mk_prefill
     (gu_ptr, gu_ptr + activation_count, gu_ptr, activation_count);
 
     launch_moe_had_rows<true, false>
-    (gu_out.data_ptr(), gu_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, dsuh, dsuh, assignments, intermediate, experts, false, assignments, stream);
+    (gu_out.data_ptr(), gu_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, dsuh, dsuh, assignments, intermediate, experts, false, assignments, top_k, stream);
 
     MoeMkGemvArgs dn = {};
     dn.A = reinterpret_cast<const half*>(gu_out.data_ptr());
@@ -1285,18 +1304,18 @@ void exl3_moe_mk_prefill
     dn.B_table_0 = dt; dn.B_table_1 = dt;
     dn.K_table_0 = dK; dn.K_table_1 = dK;
     dn.C = down_out.data_ptr();
-    dn.size_k = intermediate; dn.size_n = MOE_HIDDEN;
-    dn.experts = (int) experts; dn.assignments = assignments;
-    run_mk_stage(down_ks, dn, true, false, pcfg, dim3(MOE_HIDDEN / pcols, chunk_slots, 1), stream);
+    dn.size_k = intermediate; dn.size_n = hidden;
+    dn.experts = (int) experts; dn.assignments = assignments; dn.top_k = top_k;
+    run_mk_stage(down_ks, dn, true, false, pcfg, dim3(hidden / pcols, chunk_slots, 1), stream);
 
     launch_moe_had_rows<false, true>
-    (down_out.data_ptr(), down_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, dsvh, dsvh, assignments, MOE_HIDDEN, experts, false, assignments, stream);
+    (down_out.data_ptr(), down_out.data_ptr(), selected_ptr, order_ptr, counts_ptr, dsvh, dsvh, assignments, hidden, experts, false, assignments, top_k, stream);
 
     moe_prefill_weighted_reduce_kernel
-        <<<dim3(CEIL_DIVIDE(MOE_HIDDEN, 256), rows), 256, 0, stream>>>
+        <<<dim3(CEIL_DIVIDE(hidden, 256), rows), 256, 0, stream>>>
     (reinterpret_cast<const float*>(down_out.data_ptr()), selected_ptr, weights_ptr,
      inverse_ptr, counts_ptr, reinterpret_cast<float*>(output.data_ptr()),
-     rows, experts, MOE_HIDDEN);
+     rows, experts, hidden, top_k);
     cuda_check(hipPeekAtLastError());
 }
 

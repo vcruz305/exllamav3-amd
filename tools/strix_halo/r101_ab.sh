@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # ROCm 7.0 (production .venv + shipped .so) vs ROCm 10.1 (.venv-r101 + ~/exl3-r101 build) A/B.
 # Same commit, same harnesses, same knobs; strictly sequential (one GPU job at a time).
 #   bash tools/strix_halo/r101_ab.sh  > /tmp/r101_ab.log

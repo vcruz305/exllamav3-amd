@@ -32,7 +32,7 @@ def run(mode, out_path, forced=None):
     env["ORACLE_STEPS"] = str(STEPS)
     env["ORACLE_PROMPT"] = PROMPT
     env["PYTHONPATH"] = str(REPO)
-    cmd = [str(REPO / ".venv/bin/python"), str(WORKER), mode, str(out_path)]
+    cmd = [sys.executable, str(WORKER), mode, str(out_path)]
     if forced:
         cmd.append(str(forced))
     r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1800)
@@ -54,8 +54,13 @@ def compare(pa, pb, label):
         print(f"{label}: no logits")
         return None
     m = min(a.shape[1], b.shape[1])
+    if a.shape[1] != b.shape[1]:
+        print(f"{label}: WARNING dim-1 length mismatch {a.shape[1]} vs {b.shape[1]} -- comparing first {m}")
     a, b = a[:, :m].float(), b[:, :m].float()
     finite = torch.isfinite(a) & torch.isfinite(b)
+    if not bool(finite.all()):
+        print(f"{label}: NON-FINITE logits ({int((~finite).sum())} positions) -- comparison void, no verdict")
+        return None  # masked_fill(-inf).max() below would otherwise hide NaN and let the verdict PASS
     diff = (a - b).abs()
     max_d = diff.masked_fill(~finite, float("-inf")).max().item()
     mean_d = diff[finite].mean().item()

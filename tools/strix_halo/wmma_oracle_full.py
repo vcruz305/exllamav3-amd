@@ -126,7 +126,7 @@ def run_leg(mode, out_path, forced=None):
     env["PYTHONPATH"] = str(REPO)
     wpath = Path(tempfile.gettempdir()) / "_oracle_worker2.py"
     wpath.write_text(WORKER)
-    cmd = [str(REPO / ".venv/bin/python"), str(wpath), mode, str(out_path)]
+    cmd = [sys.executable, str(wpath), mode, str(out_path)]
     if forced:
         cmd.append(str(forced))
     r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1800)
@@ -180,6 +180,8 @@ if c_gv["gemv"] > 0 and c_gv["hgemm"] > 0 and c_gv["gemv"] < 2.5 * c_gv["hgemm"]
 n = min(t_fb.numel(), t_gv.numel())
 same = torch.equal(t_fb.flatten()[:n], t_gv.flatten()[:n])
 print(f"tokens: fb={tuple(t_fb.shape)} gv={tuple(t_gv.shape)} identical(first {n})={same}")
+if t_fb.shape != t_gv.shape:  # min() above would otherwise silently compare only the common prefix
+    fails.append(f"token count differs: fb={tuple(t_fb.shape)} gv={tuple(t_gv.shape)}")
 if not same:
     a, b = t_fb.flatten(), t_gv.flatten()
     for i in range(n):
@@ -194,9 +196,13 @@ if l_fb is not None and l_gv is not None:
         fails.append("gemv logits contain NaN")
     if torch.isposinf(b).any():
         fails.append("gemv logits contain +inf")
+    if torch.isnan(a).any():
+        fails.append("fallback logits contain NaN")
     finite = torch.isfinite(a) & torch.isfinite(b)
     diff = (a - b).abs()
     max_d = diff.masked_fill(~finite, float("-inf")).max().item()
+    if max_d == float("-inf"):  # zero finite positions: every threshold below would pass vacuously
+        fails.append("no finite logit positions to compare (all masked non-finite)")
     mean_d = diff[finite].mean().item()
     top1 = (a.argmax(-1) == b.argmax(-1)).sum().item()
     total = a.shape[0] * a.shape[1]

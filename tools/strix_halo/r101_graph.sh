@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # 10.1 launches cost more host time per kernel (decode_census: 3.8-5.0 vs 2.1 us per
 # hipLaunchKernel). Does graph replay (EXL3_BLOCK_GRAPH=1, neutral on ROCm 7) pay on 10.1?
 set -u

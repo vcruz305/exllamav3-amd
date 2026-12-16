@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # Is the flat-K PPL shift (4.225935 -> 4.223205) caused by the mixed-K work or pre-existing?
 # Controls: OLD .so (pre-change backup) vs NEW .so, x EXL3_HIP_F32OUT_VIA_F16 on/off,
 # x repo python vs pristine HEAD python (git stash of block_sparse_mlp/exl3 edits not needed:

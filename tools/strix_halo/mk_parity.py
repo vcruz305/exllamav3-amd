@@ -79,7 +79,7 @@ for layer in test:
         rel, cos = compare(out_mk, out_ref)
         ok = rel < 2e-3 and cos > 0.99999 and torch.isfinite(out_mk).all().item()
         fails += not ok
-        if rel > worst[0]: worst = (rel, cos)
+        if rel != rel or rel > worst[0]: worst = (rel, cos)  # nan-aware: python > swallows NaN, leaving worst at a finite value
         route = "decode" if bsz <= B._HIP_GROUPED_MAX_ROWS and bsz < B._HIP_PREFILL_MIN_ROWS else "prefill"
         print(f"  bsz={bsz:3d} [{route:7s}]  rel_max={rel:.2e}  cos={cos:.8f}  {'OK' if ok else 'FAIL'}")
 

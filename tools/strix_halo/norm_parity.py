@@ -44,7 +44,7 @@ for rows, dim, xd in [(2048, 2560, torch.float16), (2048, 2560, torch.float32), 
     y0 = torch.empty((rows, dim), device=dev, dtype=torch.half); y1 = torch.empty_like(y0)
     fb.rms_norm_res_in(x, w, y0, r0, 1e-6, 0.0, 1.0)
     assert nt.rms_norm_res_in(x, w, y1, r1, 1e-6, 0.0, 1.0) is not False
-    e = max(cmp(y1, y0), cmp(r1, r0)); ok = e < 2e-3; fails += not ok
+    e1, e2 = cmp(y1, y0), cmp(r1, r0); e = max(e1, e2) if e1 == e1 and e2 == e2 else float("nan"); ok = e < 2e-3; fails += not ok  # nan-aware max: python max() swallows NaN
     print(f"rms_norm_res_in ({rows}, {dim}) {str(xd)[6:]:>7} rel={e:.1e} {'OK' if ok else 'FAIL'}")
 
 for rows, dim, yd, gd, wd, gf, act, groups in [

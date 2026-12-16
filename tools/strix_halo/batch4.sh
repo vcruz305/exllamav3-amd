@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # int8 gr_mix: decode-path fidelity + 6-prompt sweeps. Log: /tmp/batch4.log
 set -u
 cd ~/exllamav3-amd && source tools/strix_halo/env.sh >/dev/null 2>&1

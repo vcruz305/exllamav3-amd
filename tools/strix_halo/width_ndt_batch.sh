@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # Cost of verify WIDTH, measured through the production path.
 # At -ndt k the verify forward carries k+1 rows. If ms/forward is flat in k, extra rows are
 # ~free and a TREE draft (which buys accepted-tokens-per-forward instead of relying on a

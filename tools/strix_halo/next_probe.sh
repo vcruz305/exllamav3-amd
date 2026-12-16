@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # Grounding for the next-steps plan: (1) Triton fp32-out GEMM vs hipBLASLt, (2) GPU idle during
 # real MTP decode (rocprofv3 kernel trace) on both toolchains.
 set -u

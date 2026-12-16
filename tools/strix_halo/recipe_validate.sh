@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # =============================================================================
 # recipe_validate.sh -- adversarial validation of the published recipe.
 #

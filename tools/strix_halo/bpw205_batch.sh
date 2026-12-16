@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # 2.05bpw pack: can it clear 60 tok/s? Log: /tmp/bpw205.log
 set -u
 cd ~/exllamav3-amd && source tools/strix_halo/env.sh >/dev/null 2>&1

@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.expanduser("~/exllamav3-amd"))
 from exllamav3 import Config, Model, Cache, Tokenizer, Generator, Job
 from exllamav3.generator.sampler import GreedySampler
 prompts = json.loads(sys.argv[1]); n = int(sys.argv[2]); nomtp = sys.argv[3] == "1"
-config = Config.from_directory(os.path.expanduser("~/models/Qwen3.8-Flash-Next-EXL3"))
+config = Config.from_directory(os.path.expanduser(os.environ.get("MODEL", "~/models/Qwen3.8-Flash-Next-EXL3")))
 model = Model.from_config(config); tok = Tokenizer.from_config(config)
 mh = 0 if nomtp else 3
 cache = Cache(model, max_num_tokens=4096, max_history=mh); model.load(progressbar=False)
@@ -47,7 +47,7 @@ print("IDS " + json.dumps(out))
 res = {}
 for tag, v in (("a", VALS[0]), ("b", VALS[1])):
     env = dict(os.environ, **{KNOB: v, "EXL3_MOE_CFG": "2", "EXL3_HIP_PREFILL_MIN_ROWS": "2"})
-    r = subprocess.run([os.path.expanduser("~/exllamav3-amd/.venv/bin/python"), "-c", WORKER, json.dumps(PROMPTS), str(N), "1" if NOMTP else "0"],
+    r = subprocess.run([sys.executable, "-c", WORKER, json.dumps(PROMPTS), str(N), "1" if NOMTP else "0"],
                        capture_output=True, text=True, env=env, timeout=1800)
     line = [l for l in r.stdout.splitlines() if l.startswith("IDS ")]
     if not line:

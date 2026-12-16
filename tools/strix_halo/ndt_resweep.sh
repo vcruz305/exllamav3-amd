@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # Draft window re-sweep after the reduced-vocab draft head made drafting ~3x cheaper: the old
 # optimum (ndt=3 dyn dc=0.6) was tuned against the full head. Six-prompt greedy, flat pack.
 set -u

@@ -23,6 +23,7 @@ from ..modules.gated_rmsnorm import GatedRMSNorm
 from ..modules.qsa_indexer import QSAIndexer
 from ..modules.attn import prepare_for_attn
 from ..cache.recurrent_util import prepare_for_recurrence
+from ..util.rope import RoPE
 from .qwen3_5 import Qwen3_5VLMoeBaseConfig
 from .qwen4_exp_mtp import Qwen4ExpMTPModel
 
@@ -37,6 +38,10 @@ from .qwen4_exp_mtp import Qwen4ExpMTPModel
 class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
     arch_string = "Qwen4ExpForConditionalGeneration"
 
+    @classmethod
+    def text_model_class(cls):
+        return Qwen4ExpModel
+
     def __init__(
         self,
         directory: str,
@@ -47,10 +52,15 @@ class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
         # with no changes; no deepstack). Text-only checkpoints (converted dirs without a
         # transplanted tower) are detected by the missing preprocessor config
         has_vision = os.path.exists(os.path.join(directory, "preprocessor_config.json"))
+        # Text-only opt-out: EXL3_SKIP_VISION=1 skips building the ViT even when the pack ships a
+        # preprocessor config (e.g. the SAGE qwen4_moe packs, for text-only benches). Default 0:
+        # multimodal loads unchanged, qwen4_exp included
+        if has_vision and os.environ.get("EXL3_SKIP_VISION", "0") == "1":
+            has_vision = False
         super().__init__(
             directory,
             "text_config",
-            Qwen4ExpModel,
+            self.text_model_class(),
             Qwen3VLVisionModel if has_vision else None,
             Qwen4ExpMTPModel,
             **kwargs
@@ -199,6 +209,8 @@ def build_qwen4_block(
             key_down_split = "experts.down_proj",
             key_routing_gate = "gate",
             key_shared_gate = "shared_expert_gate",
+            # fp32 router logits: qwen4's top-8-of-256 margins fall below fp16 resolution
+            router_dtype = torch.float,
             transpose_fused_weights = False,
             qmap = "block.mlp",
             qbits_key = qbits_key,
@@ -311,6 +323,11 @@ class Qwen4ExpModel(Model):
             "linear_attn": True,
         })
         self.recurrent_state_cls = GDNState
+
+        # Generator needs MRoPE freqs when using MMEmbeddings (vision tower present)
+        if config.vision:
+            self.caps.update({"mrope": True})
+            self.g_rope = RoPE("cpu", config.rope_settings)
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:

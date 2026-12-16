@@ -17,7 +17,7 @@ def code_objects(path):
     d = tempfile.mkdtemp(prefix="km_")
     fat = os.path.join(d, "fat.bin")
     subprocess.run([f"{LLVM}/llvm-objcopy", "--dump-section", f".hip_fatbin={fat}", path, os.path.join(d, "junk")],
-                   check=True, capture_output=True)
+                   check=True, capture_output=True, timeout=120)
     data = open(fat, "rb").read()
     magic = b"__CLANG_OFFLOAD_BUNDLE__"
     cos, pos = [], 0
@@ -37,7 +37,7 @@ def code_objects(path):
 def meta(path, want):
     out = {}
     for co in code_objects(path):
-        notes = subprocess.run([f"{LLVM}/llvm-readelf", "--notes", co], capture_output=True, text=True).stdout
+        notes = subprocess.run([f"{LLVM}/llvm-readelf", "--notes", co], capture_output=True, text=True, timeout=120).stdout
         # One YAML list item per kernel under amdhsa.kernels; the first key varies by LLVM
         # version (.agpr_count on older, .args on newer), so split on the item marker itself.
         body = notes.split("amdhsa.kernels:", 1)[-1].split("amdhsa.target", 1)[0]
@@ -51,7 +51,7 @@ def meta(path, want):
     return out
 
 def short(n):
-    n = subprocess.run([f"{LLVM}/llvm-cxxfilt"], input=n, capture_output=True, text=True).stdout.strip() or n
+    n = subprocess.run([f"{LLVM}/llvm-cxxfilt"], input=n, capture_output=True, text=True, timeout=120).stdout.strip() or n
     n = re.sub(r"\(.*$", "", n).replace("(anonymous namespace)::", "").replace("exl3_moe_mk_ns::", "")
     return n[:72]
 

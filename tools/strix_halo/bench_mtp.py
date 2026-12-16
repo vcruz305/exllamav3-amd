@@ -36,7 +36,9 @@ def main():
     import exllamav3_ext as X
     from exllamav3 import Config, Model, Cache, Tokenizer, Generator, Job
 
-    print(f"family={X.exl3_gemv_wmma_family(0)}  mtp={'OFF' if args.no_mtp else 'ON'}"
+    DRAFTER_DIR = os.path.expanduser(os.environ.get("DRAFTER", ""))
+    print(f"family={X.exl3_gemv_wmma_family(0)}  mtp={'OFF' if (args.no_mtp or DRAFTER_DIR) else 'ON'}"
+          f"  dflash2={'ON' if DRAFTER_DIR else 'off'}  bg_graph={os.environ.get('EXL3_BLOCK_GRAPH', '0')}"
           f"  ndt={args.num_draft_tokens}  dynamic={args.dynamic}", flush=True)
 
     t0 = time.time()
@@ -57,7 +59,14 @@ def main():
     model.load(progressbar=False)
 
     draft_model = draft_cache = None
-    if not args.no_mtp:
+    if DRAFTER_DIR:
+        # DFlash2: separate drafter pack as its own model; the generator routes via caps["dflash_draft"].
+        dcfg = Config.from_directory(DRAFTER_DIR)
+        draft_model = Model.from_config(dcfg)
+        draft_cache = Cache(draft_model, max_num_tokens=args.cache, max_history=MH)
+        draft_model.load(progressbar=False)
+        print(f"draft caps dflash_draft={draft_model.caps.get('dflash_draft')}", flush=True)
+    elif not args.no_mtp:
         # MTP: the draft "model" is the same directory / same config, loaded as the
         # MTP component. Mirrors model_init.init() with args.mtp = True.
         draft_config = config

@@ -73,12 +73,18 @@ class RoutingCFG:
     router_logits_gfx12: torch.Tensor | None = None
     routing_weights_gfx12: torch.Tensor | None = None
     selected_experts_gfx12: torch.Tensor | None = None
+    logits_dtype: torch.dtype = torch.half   # std torch routers: torch.float projects the logits in fp32 (qwen4_moe)
+    gate_tensor_f32: torch.Tensor | None = None       # lazy fp32 gate copy for the fp32-logit std path
 
 
 _HIP_ROUTER_HIDDEN = 2560
 _HIP_ROUTER_EXPERTS = 512
 _HIP_ROUTER_TOP_K = 10
 _HIP_ROUTER_MAX_ROWS = 16
+# Qwen4-35B-A3B std-router envelope: hidden 2048, 256 experts, top-8, fp32 logits.
+_HIP_ROUTER_QWEN4_HIDDEN = 2048
+_HIP_ROUTER_QWEN4_EXPERTS = 256
+_HIP_ROUTER_QWEN4_TOP_K = 8
 
 
 def _hip_grouped_max_rows() -> int:
@@ -127,17 +133,33 @@ def _hip_router_device_supported(device):
     return arch in ("gfx1200", "gfx1201", "gfx1150", "gfx1151", "gfx1152") and getattr(props, "warp_size", 0) == 32
 
 
-def _hip_router_config_supported(cfg):
+def _hip_router_shapes_supported(cfg):
+    """Shape/dtype eligibility for the gfx12 std router, independent of the device
+    (pure-Python seam so the gate table is unit-testable without a GPU)."""
     gate = cfg.gate_tensor
-    return (
-        cfg.num_experts == _HIP_ROUTER_EXPERTS and
-        cfg.num_experts_per_tok == _HIP_ROUTER_TOP_K and
+    common = (
         cfg.per_expert_scale is None and
         cfg.router_bias is None and
-        gate.dtype == torch.half and gate.is_contiguous() and
-        tuple(gate.shape) == (_HIP_ROUTER_HIDDEN, _HIP_ROUTER_EXPERTS) and
-        _hip_router_device_supported(gate.device)
+        gate.dtype == torch.half and gate.is_contiguous()
     )
+    fn = (
+        cfg.num_experts == _HIP_ROUTER_EXPERTS and
+        cfg.num_experts_per_tok == _HIP_ROUTER_TOP_K and
+        tuple(gate.shape) == (_HIP_ROUTER_HIDDEN, _HIP_ROUTER_EXPERTS)
+    )
+    # Qwen4 runs the fp32-logit std path: the kernel keeps the scores in fp32 (the same
+    # semantics as _routing_std_torch's fp32 projection) instead of rounding to half.
+    qwen4 = (
+        cfg.logits_dtype == torch.float and
+        cfg.num_experts == _HIP_ROUTER_QWEN4_EXPERTS and
+        cfg.num_experts_per_tok == _HIP_ROUTER_QWEN4_TOP_K and
+        tuple(gate.shape) == (_HIP_ROUTER_QWEN4_HIDDEN, _HIP_ROUTER_QWEN4_EXPERTS)
+    )
+    return common and (fn or qwen4)
+
+
+def _hip_router_config_supported(cfg):
+    return _hip_router_shapes_supported(cfg) and _hip_router_device_supported(cfg.gate_tensor.device)
 
 
 def _hip_router_call_supported(bsz, cfg, y, params):
@@ -146,7 +168,7 @@ def _hip_router_call_supported(bsz, cfg, y, params):
         1 <= bsz <= _HIP_ROUTER_MAX_ROWS and not params.get("activate_all_experts") and
         _hip_router_config_supported(cfg) and
         y.dtype == torch.half and y.is_contiguous() and
-        tuple(y.shape) == (bsz, _HIP_ROUTER_HIDDEN)
+        tuple(y.shape) == (bsz, cfg.gate_tensor.shape[0])
     )
 
 
@@ -166,12 +188,15 @@ def _prepare_hip_router_buffers(cfg):
         # non-reentrant workspaces, so Generator batches are stream-ordered rather than callers
         # needing separate buffers for speculative streams.
         device = cfg.gate_tensor.device
+        # fp32-logit routers (qwen4_moe) keep the kernel scores in fp32; half-logit routers
+        # round to half exactly as before. The kernel dispatches on the scores dtype.
+        scores_dtype = torch.float if cfg.logits_dtype == torch.float else torch.half
         cfg.router_logits_gfx12 = torch.empty(
-            (_HIP_ROUTER_MAX_ROWS, _HIP_ROUTER_EXPERTS), device = device, dtype = torch.half)
+            (_HIP_ROUTER_MAX_ROWS, cfg.num_experts), device = device, dtype = scores_dtype)
         cfg.selected_experts_gfx12 = torch.empty(
-            (_HIP_ROUTER_MAX_ROWS, _HIP_ROUTER_TOP_K), device = device, dtype = torch.long)
+            (_HIP_ROUTER_MAX_ROWS, cfg.num_experts_per_tok), device = device, dtype = torch.long)
         cfg.routing_weights_gfx12 = torch.empty(
-            (_HIP_ROUTER_MAX_ROWS, _HIP_ROUTER_TOP_K), device = device, dtype = torch.half)
+            (_HIP_ROUTER_MAX_ROWS, cfg.num_experts_per_tok), device = device, dtype = torch.half)
 
 
 def _hip_router_buffers(cfg, rows):
@@ -185,7 +210,14 @@ def _hip_router_buffers(cfg, rows):
     )
 
 def _routing_std_torch(cfg, y, params, include_bias = False):
-    router_logits = torch.matmul(y, cfg.gate_tensor)
+    if cfg.logits_dtype == torch.float:
+        # qwen4_moe (256 experts, top-8): top-k boundary margins fall below fp16 resolution, so
+        # the projection runs in fp32 (router_dtype = float); the fp32 gate is cached on the cfg
+        if cfg.gate_tensor_f32 is None:
+            cfg.gate_tensor_f32 = cfg.gate_tensor.float().contiguous()
+        router_logits = torch.matmul(y.float(), cfg.gate_tensor_f32)
+    else:
+        router_logits = torch.matmul(y, cfg.gate_tensor)
     router_logits_f = router_logits.float()
     if include_bias and cfg.router_bias is not None:
         router_logits_f = router_logits_f + cfg.router_bias.float()

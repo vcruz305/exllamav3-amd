@@ -18,10 +18,13 @@ namespace {
 
 constexpr int WAVE_SIZE = 32;
 constexpr int GEMV_WAVES = 8;
-constexpr int ROUTER_HIDDEN = 2560;
-constexpr int ROUTER_EXPERTS = 512;
-constexpr int ROUTER_TOP_K = 10;
 constexpr int MAX_ROUTER_ROWS = 16;
+// Shared-memory envelope. Experts and top_k are runtime; the validated shapes both fit:
+// FN (hidden 2560, 512 experts, top-10) and Qwen4 (hidden 2048, 256 experts, top-8).
+constexpr int MAX_ROUTER_EXPERTS = 512;
+constexpr int MAX_ROUTER_TOP_K = 10;
+constexpr int MAX_ROUTER_WAVES = MAX_ROUTER_EXPERTS / WAVE_SIZE;
+constexpr int MAX_ROUTER_CANDIDATES = MAX_ROUTER_WAVES * MAX_ROUTER_TOP_K;
 constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
 
 __device__ __forceinline__
@@ -64,29 +67,37 @@ float wave_reduce_sum(float value)
     return __shfl(value, 0, WAVE_SIZE);
 }
 
+// One warp per expert score. FP32 selects the Qwen4 scores dtype (fp32 accumulation kept in
+// fp32); the half instantiation rounds to half exactly like the original FN kernel.
+template <bool FP32>
 __global__ __launch_bounds__(GEMV_WAVES * WAVE_SIZE)
 void routing_gemv_gfx12_bsz1_kernel
 (
     const half* __restrict__ hidden,
     const half* __restrict__ gate_t,
-    half* __restrict__ scores
+    void* __restrict__ scores,
+    int hidden_len,
+    int experts
 )
 {
     const int row = blockIdx.y;
     const int wave = threadIdx.x / WAVE_SIZE;
     const int lane = threadIdx.x % WAVE_SIZE;
     const int expert = blockIdx.x * GEMV_WAVES + wave;
-    hidden += static_cast<size_t>(row) * ROUTER_HIDDEN;
-    scores += static_cast<size_t>(row) * ROUTER_EXPERTS;
-    if (expert >= ROUTER_EXPERTS) return;
+    hidden += static_cast<size_t>(row) * hidden_len;
+    if constexpr (FP32)
+        scores = static_cast<float*>(scores) + static_cast<size_t>(row) * experts;
+    else
+        scores = static_cast<half*>(scores) + static_cast<size_t>(row) * experts;
+    if (expert >= experts) return;
 
     const half2* hidden2 = reinterpret_cast<const half2*>(hidden);
     const half2* gate2 = reinterpret_cast<const half2*>(
-        gate_t + static_cast<size_t>(expert) * ROUTER_HIDDEN);
+        gate_t + static_cast<size_t>(expert) * hidden_len);
 
     float sum = 0.0f;
     #pragma unroll 2
-    for (int col = lane; col < ROUTER_HIDDEN / 2; col += WAVE_SIZE)
+    for (int col = lane; col < hidden_len / 2; col += WAVE_SIZE)
     {
         const half2 h = hidden2[col];
         const half2 g = gate2[col];
@@ -95,44 +106,58 @@ void routing_gemv_gfx12_bsz1_kernel
     }
 
     sum = wave_reduce_sum(sum);
-    if (lane == 0) scores[expert] = __float2half_rn(sum);
+    if (lane == 0)
+    {
+        if constexpr (FP32)
+            static_cast<float*>(scores)[expert] = sum;
+        else
+            static_cast<half*>(scores)[expert] = __float2half_rn(sum);
+    }
 }
 
-// This is the standard routing top-k reduction from routing.cu, specialized to the
-// validated E=512/K=10 wave32 decode shape. Each wave first contributes its ten best
-// candidates; wave 0 then selects and normalizes the global ten in descending order.
-__global__ __launch_bounds__(ROUTER_EXPERTS)
+// This is the standard routing top-k reduction from routing.cu, parameterized on (experts,
+// top_k) within the shared-memory envelope above. Each wave first contributes its top_k best
+// candidates; wave 0 then selects and normalizes the global top_k in descending order. The
+// FN shape (512/10) reproduces the original compile-time instantiation exactly: same values,
+// same butterfly orders, same candidate layout (stride top_k = 10).
+template <bool FP32>
+__global__ __launch_bounds__(MAX_ROUTER_EXPERTS)
 void routing_std_topk_gfx12_bsz1_kernel
 (
-    const half* __restrict__ scores,
+    const void* __restrict__ scores,
     int64_t* __restrict__ topk_indices,
-    half* __restrict__ topk_weights
+    half* __restrict__ topk_weights,
+    int experts,
+    int top_k
 )
 {
-    constexpr int NUM_WAVES = ROUTER_EXPERTS / WAVE_SIZE;
-    constexpr int NUM_CANDIDATES = NUM_WAVES * ROUTER_TOP_K;
-
-    __shared__ float candidates_key[NUM_CANDIDATES];
-    __shared__ int candidates_idx[NUM_CANDIDATES];
-    __shared__ float wave_max[NUM_WAVES];
+    __shared__ float candidates_key[MAX_ROUTER_CANDIDATES];
+    __shared__ int candidates_idx[MAX_ROUTER_CANDIDATES];
+    __shared__ float wave_max[MAX_ROUTER_WAVES];
     __shared__ float global_max;
-    __shared__ float selected_exp[ROUTER_TOP_K];
-    __shared__ int selected_idx[ROUTER_TOP_K];
+    __shared__ float selected_exp[MAX_ROUTER_TOP_K];
+    __shared__ int selected_idx[MAX_ROUTER_TOP_K];
 
+    const int num_waves = experts / WAVE_SIZE;
     const int tid = threadIdx.x;
     const int lane = tid % WAVE_SIZE;
     const int wave = tid / WAVE_SIZE;
-    scores += static_cast<size_t>(blockIdx.x) * ROUTER_EXPERTS;
-    topk_indices += static_cast<size_t>(blockIdx.x) * ROUTER_TOP_K;
-    topk_weights += static_cast<size_t>(blockIdx.x) * ROUTER_TOP_K;
-    const float logit = __half2float(scores[tid]);
+    if constexpr (FP32)
+        scores = static_cast<const float*>(scores) + static_cast<size_t>(blockIdx.x) * experts;
+    else
+        scores = static_cast<const half*>(scores) + static_cast<size_t>(blockIdx.x) * experts;
+    topk_indices += static_cast<size_t>(blockIdx.x) * top_k;
+    topk_weights += static_cast<size_t>(blockIdx.x) * top_k;
+    const float logit = FP32
+        ? static_cast<const float*>(scores)[tid]
+        : __half2float(static_cast<const half*>(scores)[tid]);
 
     float max_logit = wave_reduce_max(logit);
     if (lane == 0) wave_max[wave] = max_logit;
     __syncthreads();
     if (wave == 0)
     {
-        max_logit = lane < NUM_WAVES ? wave_max[lane] : NEG_INF;
+        max_logit = lane < num_waves ? wave_max[lane] : NEG_INF;
         max_logit = wave_reduce_max(max_logit);
         if (lane == 0) global_max = max_logit;
     }
@@ -140,15 +165,16 @@ void routing_std_topk_gfx12_bsz1_kernel
     float key = logit;
     int idx = tid;
     #pragma unroll
-    for (int rank = 0; rank < ROUTER_TOP_K; ++rank)
+    for (int rank = 0; rank < MAX_ROUTER_TOP_K; ++rank)
     {
+        if (rank >= top_k) break;
         float best_key = key;
         int best_idx = idx;
         wave_reduce_best(best_key, best_idx);
         if (lane == rank)
         {
-            candidates_key[wave * ROUTER_TOP_K + rank] = best_key;
-            candidates_idx[wave * ROUTER_TOP_K + rank] = best_idx;
+            candidates_key[wave * top_k + rank] = best_key;
+            candidates_idx[wave * top_k + rank] = best_idx;
         }
         if (idx == best_idx)
         {
@@ -158,9 +184,10 @@ void routing_std_topk_gfx12_bsz1_kernel
     }
     __syncthreads();
 
-    // 160 candidates are compacted to 50, then 20, then the final ten. The fixed
-    // bounds avoid dynamic masks and shifts and preserve routing.cu's candidate order.
-    int num_candidates = NUM_CANDIDATES;
+    // The candidates are compacted wave by wave (160 -> 50 -> 20 -> 10 for the FN shape).
+    // The fixed shared bounds avoid dynamic masks and shifts and preserve routing.cu's
+    // candidate order; the stride is the runtime top_k.
+    int num_candidates = num_waves * top_k;
     while (num_candidates > WAVE_SIZE)
     {
         const int stage_waves = (num_candidates + WAVE_SIZE - 1) / WAVE_SIZE;
@@ -174,15 +201,16 @@ void routing_std_topk_gfx12_bsz1_kernel
         if (active_wave)
         {
             #pragma unroll
-            for (int rank = 0; rank < ROUTER_TOP_K; ++rank)
+            for (int rank = 0; rank < MAX_ROUTER_TOP_K; ++rank)
             {
+                if (rank >= top_k) break;
                 float best_key = key;
                 int best_idx = idx;
                 wave_reduce_best(best_key, best_idx);
                 if (lane == rank)
                 {
-                    candidates_key[wave * ROUTER_TOP_K + rank] = best_key;
-                    candidates_idx[wave * ROUTER_TOP_K + rank] = best_idx;
+                    candidates_key[wave * top_k + rank] = best_key;
+                    candidates_idx[wave * top_k + rank] = best_idx;
                 }
                 if (idx == best_idx)
                 {
@@ -192,7 +220,7 @@ void routing_std_topk_gfx12_bsz1_kernel
             }
         }
         __syncthreads();
-        num_candidates = stage_waves * ROUTER_TOP_K;
+        num_candidates = stage_waves * top_k;
     }
 
     if (wave == 0)
@@ -200,8 +228,9 @@ void routing_std_topk_gfx12_bsz1_kernel
         key = lane < num_candidates ? candidates_key[lane] : NEG_INF;
         idx = lane < num_candidates ? candidates_idx[lane] : -1;
         #pragma unroll
-        for (int rank = 0; rank < ROUTER_TOP_K; ++rank)
+        for (int rank = 0; rank < MAX_ROUTER_TOP_K; ++rank)
         {
+            if (rank >= top_k) break;
             float best_key = key;
             int best_idx = idx;
             wave_reduce_best(best_key, best_idx);
@@ -219,9 +248,9 @@ void routing_std_topk_gfx12_bsz1_kernel
         }
         __syncwarp();
 
-        const float e = lane < ROUTER_TOP_K ? selected_exp[lane] : 0.0f;
+        const float e = lane < top_k ? selected_exp[lane] : 0.0f;
         const float sum = wave_reduce_sum(e) + 1.0e-20f;
-        if (lane < ROUTER_TOP_K)
+        if (lane < top_k)
         {
             topk_indices[lane] = static_cast<int64_t>(selected_idx[lane]);
             topk_weights[lane] = __float2half_rn(e / sum);
@@ -292,29 +321,75 @@ void routing_std_gfx12_bsz1
     const int64_t rows = hidden.size(0);
     TORCH_CHECK(rows > 0 && rows <= MAX_ROUTER_ROWS,
                 "routing_std_gfx12_bsz1 supports 1 through ", MAX_ROUTER_ROWS, " rows");
-    check_tensor(hidden, hidden.device(), at::kHalf, {rows, ROUTER_HIDDEN}, "hidden", 16);
-    check_tensor(gate_t, hidden.device(), at::kHalf,
-                 {ROUTER_EXPERTS, ROUTER_HIDDEN}, "gate_t", 16);
-    check_tensor(scores, hidden.device(), at::kHalf, {rows, ROUTER_EXPERTS}, "scores", 16);
-    check_tensor(topk_indices, hidden.device(), at::kLong,
-                 {rows, ROUTER_TOP_K}, "topk_indices", 16);
-    check_tensor(topk_weights, hidden.device(), at::kHalf,
-                 {rows, ROUTER_TOP_K}, "topk_weights", 16);
+    const int hidden_len = (int) hidden.size(1);
+    TORCH_CHECK(hidden_len >= 2 && hidden_len % 2 == 0,
+                "routing_std_gfx12_bsz1: hidden width must be even");
+    TORCH_CHECK(gate_t.dim() == 2 && gate_t.size(1) == hidden_len &&
+                gate_t.size(0) >= WAVE_SIZE && gate_t.size(0) <= MAX_ROUTER_EXPERTS &&
+                gate_t.size(0) % WAVE_SIZE == 0,
+                "routing_std_gfx12_bsz1: gate_t must be [experts, hidden] with experts a ",
+                "multiple of ", WAVE_SIZE, " and at most ", MAX_ROUTER_EXPERTS);
+    const int experts = (int) gate_t.size(0);
+    TORCH_CHECK(topk_indices.dim() == 2 && topk_indices.size(0) == rows &&
+                topk_indices.size(1) >= 1 && topk_indices.size(1) <= MAX_ROUTER_TOP_K &&
+                topk_indices.size(1) <= experts,
+                "routing_std_gfx12_bsz1: topk_indices must be [rows, top_k] with 1 <= top_k <= ",
+                MAX_ROUTER_TOP_K);
+    const int top_k = (int) topk_indices.size(1);
+    check_tensor(hidden, hidden.device(), at::kHalf, {rows, hidden_len}, "hidden", 16);
+    check_tensor(gate_t, hidden.device(), at::kHalf, {experts, hidden_len}, "gate_t", 16);
+    const bool fp32_scores = scores.dtype() == at::kFloat;
+    TORCH_CHECK(scores.device() == hidden.device() && scores.is_contiguous() &&
+                (fp32_scores || scores.dtype() == at::kHalf) &&
+                scores.dim() == 2 && scores.size(0) == rows && scores.size(1) == experts,
+                "routing_std_gfx12_bsz1: scores must be contiguous device half or float [rows, experts]");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(scores.data_ptr()) % 16 == 0,
+                "routing_std_gfx12_bsz1: scores must be 16-byte aligned");
+    check_tensor(topk_indices, hidden.device(), at::kLong, {rows, top_k}, "topk_indices", 16);
+    check_tensor(topk_weights, hidden.device(), at::kHalf, {rows, top_k}, "topk_weights", 16);
 
     hipStream_t stream = at::cuda::getCurrentCUDAStream(device).stream();
-    routing_gemv_gfx12_bsz1_kernel<<<dim3(ROUTER_EXPERTS / GEMV_WAVES, rows),
-                                     GEMV_WAVES * WAVE_SIZE, 0, stream>>>
-    (
-        reinterpret_cast<const half*>(hidden.data_ptr()),
-        reinterpret_cast<const half*>(gate_t.data_ptr()),
-        reinterpret_cast<half*>(scores.data_ptr())
-    );
-    routing_std_topk_gfx12_bsz1_kernel<<<rows, ROUTER_EXPERTS, 0, stream>>>
-    (
-        reinterpret_cast<const half*>(scores.data_ptr()),
-        reinterpret_cast<int64_t*>(topk_indices.data_ptr()),
-        reinterpret_cast<half*>(topk_weights.data_ptr())
-    );
+    const dim3 gemv_grid(experts / GEMV_WAVES, rows);
+    if (fp32_scores)
+    {
+        routing_gemv_gfx12_bsz1_kernel<true><<<gemv_grid,
+                                            GEMV_WAVES * WAVE_SIZE, 0, stream>>>
+        (
+            reinterpret_cast<const half*>(hidden.data_ptr()),
+            reinterpret_cast<const half*>(gate_t.data_ptr()),
+            scores.data_ptr(),
+            hidden_len,
+            experts
+        );
+        routing_std_topk_gfx12_bsz1_kernel<true><<<rows, experts, 0, stream>>>
+        (
+            scores.data_ptr(),
+            reinterpret_cast<int64_t*>(topk_indices.data_ptr()),
+            reinterpret_cast<half*>(topk_weights.data_ptr()),
+            experts,
+            top_k
+        );
+    }
+    else
+    {
+        routing_gemv_gfx12_bsz1_kernel<false><<<gemv_grid,
+                                             GEMV_WAVES * WAVE_SIZE, 0, stream>>>
+        (
+            reinterpret_cast<const half*>(hidden.data_ptr()),
+            reinterpret_cast<const half*>(gate_t.data_ptr()),
+            scores.data_ptr(),
+            hidden_len,
+            experts
+        );
+        routing_std_topk_gfx12_bsz1_kernel<false><<<rows, experts, 0, stream>>>
+        (
+            scores.data_ptr(),
+            reinterpret_cast<int64_t*>(topk_indices.data_ptr()),
+            reinterpret_cast<half*>(topk_weights.data_ptr()),
+            experts,
+            top_k
+        );
+    }
     cuda_check(hipPeekAtLastError());
 }
 

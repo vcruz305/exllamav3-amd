@@ -29,7 +29,7 @@ def run(mode, out, forced=None):
                 "ORACLE_MODEL": MODEL, "ORACLE_STEPS": "16",
                 "ORACLE_PROMPT": "The capital of France is",
                 "PYTHONPATH": str(REPO)})
-    cmd = [str(REPO / ".venv/bin/python"), str(WORKER), mode, str(out)]
+    cmd = [sys.executable, str(WORKER), mode, str(out)]
     if forced:
         cmd.append(str(forced))
     r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1800)

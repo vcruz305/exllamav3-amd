@@ -47,11 +47,23 @@ using FragC_h = HipVec<half2, 2>;   // legacy fp16-accumulate shape, kept for sh
 // Arch family macros. gfx12 (RDNA4) and gfx11.5 (RDNA3.5) both have a wave32
 // v_wmma_f32_16x16x16_f16, but with DIFFERENT builtins and DIFFERENT fragment
 // layouts -- they are not interchangeable. See the layout comments below.
-#if defined(EXL3_HIP_WMMA_GFX12)
+#if defined(__gfx1200__) || defined(__gfx1201__)
     #define EXL3_HIP_WMMA_GFX12 1
 #endif
 #if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
     #define EXL3_HIP_WMMA_GFX115 1
+#endif
+
+// Compile-time tripwire: a gfx-family target must always activate its WMMA
+// family macro, or the decode kernels silently fall to the no-op mma_ab_h_hip
+// branch (zero/garbage logits, correct-looking PPL). This guard exists because
+// tools/strix_halo/patch_gfx115.py once clobbered the define guards above into
+// self-referential no-ops and no build failed.
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && !defined(EXL3_HIP_WMMA_GFX12)
+#error "gfx12 target but EXL3_HIP_WMMA_GFX12 undefined: WMMA decode compiles to a silent no-op. Restore the __gfx12xx__ define guard (top of this file) or pass -DEXL3_HIP_WMMA_GFX12."
+#endif
+#if (defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)) && !defined(EXL3_HIP_WMMA_GFX115)
+#error "gfx11.5 target but EXL3_HIP_WMMA_GFX115 undefined: check the __gfx115x__ define guard (top of this file)."
 #endif
 
 // WMMA operand registers on gfx12: 8 fp16 per lane (A and B) -> one 128-bit vector reg.

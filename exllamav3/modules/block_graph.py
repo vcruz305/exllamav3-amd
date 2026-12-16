@@ -116,6 +116,13 @@ class BlockGraphRunner:
         mlp = block.mlp
         if not torch.version.hip:
             return None
+        # DFlash2/MTP export taps must run eagerly: a graph replay early-returns in
+        # TransformerBlock.forward above the export hook, starving params["export_states"].
+        ea = params.get("export_attn_input_layers")
+        es = params.get("export_state_layers")
+        if (ea and block.layer_idx in ea) or (es and block.layer_idx in es):
+            self.stats["declines"]["export_tap"] += 1
+            return None
         if params.get("prefill") or params.get("reconstruct") or \
                 params.get("activate_all_experts") or params.get("autosplit_measure") or \
                 params.get("quant_preserve") is not None or "capture" in params:
@@ -129,7 +136,8 @@ class BlockGraphRunner:
             return None
         if not isinstance(mlp, BlockSparseMLP) or \
                 not (getattr(mlp, "support_hip_grouped", False) or
-                     getattr(mlp, "support_hip_prefill", False)):
+                     getattr(mlp, "support_hip_prefill", False) or
+                     getattr(mlp, "support_hip_mk", False)):
             self.stats["declines"]["mlp_route"] += 1
             return None
         if getattr(mlp, "tp_mode", None) is not None or getattr(attn, "tp_reduce", False) or \
@@ -161,6 +169,13 @@ class BlockGraphRunner:
             # torch.bincount in the generic MoE branch issues a capture-rejected H2D even when
             # the gfx12 prefill route is eligible; capture requires the sync-free histogram.
             self.stats["declines"]["sync_free_count_off"] += 1
+            return None
+        probe = getattr(mlp, "hip_route_capture_safe", None)
+        if probe is not None and not probe(rows):
+            # The generic MoE fallback may host-read the expert histogram
+            # (tolist), which aborts capture; decline the shape up front so
+            # capture is never a roulette over untested shapes.
+            self.stats["declines"]["moe_readback"] += 1
             return None
         rsg = params.get("recurrent_states")
         if not rsg or rsg[0].exported:

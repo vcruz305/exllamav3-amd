@@ -36,7 +36,7 @@ if args.compare:
     for i in range(n):
         x, y = la[i].float(), lb[i].float()
         d = (x - y).abs()
-        maxdiff = max(maxdiff, d.max().item())
+        dm = d.max().item(); maxdiff = max(maxdiff, dm) if dm == dm else float("inf")  # nan-safe: python max(0.0, nan) returns 0.0 and hides NaN logits
         meandiff += d.mean().item()
         if x.argmax().item() == y.argmax().item():
             top1_agree += 1

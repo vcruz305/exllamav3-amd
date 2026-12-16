@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # fp32-out-via-fp16 for prefill: speed A/B + PPL gate. Log: /tmp/f32.log
 set -u
 cd ~/exllamav3-amd && source tools/strix_halo/env.sh >/dev/null 2>&1

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+source "$(dirname "$0")/env.gfx1201.sh" ""
 # Prefill-change verification on framework2: parity, PPL (both packs), decode regression
 # (six-prompt sweep), prefill tok/s at 8k / 32k (both packs). Sequential.
 set -u

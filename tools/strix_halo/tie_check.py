@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.expanduser("~/exllamav3-amd"))
 from exllamav3 import Config, Model, Cache, Tokenizer, Generator, Job
 from exllamav3.generator.sampler import GreedySampler
 mode, prompt, n, seq_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-config = Config.from_directory(os.path.expanduser("~/models/Qwen3.8-Flash-Next-EXL3"))
+config = Config.from_directory(os.path.expanduser(os.environ.get("MODEL", "~/models/Qwen3.8-Flash-Next-EXL3")))
 model = Model.from_config(config); tok = Tokenizer.from_config(config)
 cache = Cache(model, max_num_tokens=4096); model.load(progressbar=False)
 gen = Generator(model=model, cache=cache, tokenizer=tok)
@@ -43,7 +43,7 @@ else:
     L = torch.cat(logits, dim=1)
     torch.save(L.float(), seq_path + "." + mode); print("LOGITS", tuple(L.shape))
 """
-py = os.path.expanduser("~/exllamav3-amd/.venv/bin/python")
+py = os.path.join(os.environ.get("EXL3_VENV", os.path.expanduser("~/exllamav3-amd/.venv")), "bin", "python")
 seq = "/tmp/tie_seq.pt"
 def run(mode, v):
     env = dict(os.environ, **{KNOB: v, "EXL3_MOE_CFG": "2", "EXL3_HIP_PREFILL_MIN_ROWS": "2"})

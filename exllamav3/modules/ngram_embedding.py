@@ -1,13 +1,14 @@
 from __future__ import annotations
 from typing_extensions import override
 import os
+from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 import torch
 from ..model.config import Config
 from ..loader.safetensors import DiskTensorHandle
 from ..ext import exllamav3_ext as ext
 from . import Module
-from .quant.exl3_lib.ngram_codec import ROW_DIM, mul1_codebook, dequant_rows, words_per_row
+from .quant.exl3_lib.ngram_codec import mul1_codebook, dequant_rows, words_per_row, check_row_dim
 
 """
 Hashed n-gram embedding table (Qwen3.8-Flash-Next ple_embedding and kin): maps each token position
@@ -91,7 +92,9 @@ class NGramEmbedding(Module):
         self.num_heads = (ngram_size - 1) * heads_per_ngram
         self.ple_embed_dim = ple_embed_dim
         self.head_dim = ple_embed_dim // self.num_heads
-        assert self.head_dim == ROW_DIM, f"expected {ROW_DIM}-D embedding rows, got {self.head_dim}"
+        # The n-gram row width is this module's per-head width (ple_embed_dim / num_heads): 160
+        # for the Flash-Next family, 128 for qwen4_moe
+        check_row_dim(self.head_dim)
         self.eos_token_id = eos_token_id
         # None: defer to config.infer_params.ngram_stream_from_disk at load time (the load-time
         # option; also EXL3_NGRAM_STREAM). An explicit bool here overrides it
@@ -101,7 +104,7 @@ class NGramEmbedding(Module):
         self.mode = None            # "trellis_disk" | "trellis_ram" | "fp16_disk" | "fp16_ram"
         self.K = None
         # The table is always kept as its individual shard tensors: RAM modes hold a list of CPU
-        # tensors ((rows, 160) bf16/fp16 or (rows, words) int16), disk modes a list of
+        # tensors ((rows, row_dim) bf16/fp16 or (rows, words) int16), disk modes a list of
         # DiskTensorHandle. Never concatenated (a cat would transiently double the tens-of-GB
         # footprint); lookups route rows to shards instead. All shards but the last hold
         # rows_per_shard rows
@@ -149,6 +152,19 @@ class NGramEmbedding(Module):
         for f in {stc.tensor_file_map[n] for n in names.values() if n in stc.tensor_file_map}:
             stc.release_file(f)
 
+    def _set_table(self, table, quantized: bool):
+        """Install the backing store's geometry (the fork's seam: load() routes through here).
+
+        The n-gram row width is this module's per-head width (ple_embed_dim / heads): 160 for the
+        Flash-Next family, 128 for qwen4_moe. For a quantized table, K follows from the stored
+        words: words = 1 + dim * K / 16."""
+        self.num_rows = table.num_rows
+        self.K = (table.row_words - 1) * 16 // self.head_dim if quantized else None
+        assert table.row_words == (words_per_row(self.K, self.head_dim) if quantized else self.head_dim), \
+            f"n-gram table row width {table.row_words} does not match head_dim {self.head_dim}"
+        if quantized:
+            check_row_dim(self.head_dim, self.K)
+
     @override
     def load(self, device: torch.device, **kwargs):
         self.device = device
@@ -179,10 +195,9 @@ class NGramEmbedding(Module):
         if trellis_keys:
             # quantized table
             shapes = shard_shapes(trellis_keys)
-            words = shapes[0][1]
-            self.K = (words - 1) * 16 // ROW_DIM
-            assert words == words_per_row(self.K)
-            assert all(s[1] == words for s in shapes)
+            assert all(s[1] == shapes[0][1] for s in shapes)
+            self._set_table(SimpleNamespace(num_rows = self.num_rows, row_words = shapes[0][1]),
+                            quantized = True)
             self._load_aux({
                 "offsets": f"{self.key}.head_offsets",
                 "sizes": f"{self.key}.head_vocab_sizes",
@@ -206,7 +221,9 @@ class NGramEmbedding(Module):
                 "multipliers": f"{parent}.layer_multipliers",
             })
             shapes = shard_shapes(keys)
-            assert all(s[1] == ROW_DIM for s in shapes)
+            assert all(s[1] == shapes[0][1] for s in shapes)
+            self._set_table(SimpleNamespace(num_rows = self.num_rows, row_words = shapes[0][1]),
+                            quantized = False)
 
         quantized = trellis_keys != []
         stream_from_disk = self.stream_from_disk
@@ -282,7 +299,7 @@ class NGramEmbedding(Module):
 
     @override
     def weights_numel(self):
-        return self.num_rows * ROW_DIM
+        return self.num_rows * self.head_dim
 
     def _fetch_packed(self, uids_cpu: torch.Tensor) -> torch.Tensor:
         """Gather rows of the backing store (packed int16 or raw fp16/bf16) to CPU, routing
@@ -366,7 +383,7 @@ class NGramEmbedding(Module):
         uids, inverse = torch.unique(flat, return_inverse = True)
         rows = self.fetch_rows(uids, out_dtype or self.out_dtype or torch.half)
         out = rows[inverse.to(self.device)]
-        return out.view(bsz, seq_len, H * ROW_DIM)
+        return out.view(bsz, seq_len, H * self.head_dim)
 
     def forward_reference(self, x: torch.Tensor, params: dict,
                           out_dtype: torch.dtype | None = None) -> torch.Tensor:
@@ -499,7 +516,7 @@ class NGramEmbedding(Module):
         trellis = self.mode.startswith("trellis")
         pin = self._acquire_pin(
             bsz * out_len * self.num_heads,
-            words_per_row(self.K) if trellis else ROW_DIM,
+            words_per_row(self.K, self.head_dim) if trellis else self.head_dim,
             torch.int16 if trellis else self._row_dtype)
         for h in self.handles or []:
             h._ensure_open()        # lazy open isn't thread-safe; do it here, not on the worker
@@ -533,7 +550,7 @@ class NGramEmbedding(Module):
         H = self.num_heads
         n = bsz * out_len * H
         dev = self.device
-        row_words = words_per_row(self.K) if trellis else ROW_DIM
+        row_words = words_per_row(self.K, self.head_dim) if trellis else self.head_dim
         row_dtype = torch.int16 if trellis else self._row_dtype
 
         entry = self._match(ids)
@@ -551,7 +568,7 @@ class NGramEmbedding(Module):
         inv_d = pin.inverse[:n].to(dev, non_blocking = True)
         if trellis:
             heads_d = pin.heads[:U].to(dev, non_blocking = True)
-            rows = torch.empty((U, ROW_DIM), dtype = torch.half, device = dev)
+            rows = torch.empty((U, self.head_dim), dtype = torch.half, device = dev)
             ext.ngram_dequant(packed_d, self.K, heads_d, self.head_bias, rows)
         else:
             rows = packed_d.float()
@@ -559,6 +576,6 @@ class NGramEmbedding(Module):
             pin.event = torch.cuda.Event()
             pin.event.record(torch.cuda.current_stream(rows.device))
         pin.held = False
-        out = rows.index_select(0, inv_d).view(bsz, out_len, H * ROW_DIM)
+        out = rows.index_select(0, inv_d).view(bsz, out_len, H * self.head_dim)
         dt = out_dtype or self.out_dtype or torch.half
         return out.to(dt)
