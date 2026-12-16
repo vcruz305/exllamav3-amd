@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import torch
+
 from .qwen4_exp import Qwen4ExpConfig, Qwen4ExpModel
 
 # Qwen/Qwen4-35B-A3B (HF model_type "qwen4_moe", architecture Qwen4MoeForConditionalGeneration).
@@ -14,6 +16,7 @@ from .qwen4_exp import Qwen4ExpConfig, Qwen4ExpModel
 
 class Qwen4MoeConfig(Qwen4ExpConfig):
     arch_string = "Qwen4MoeForConditionalGeneration"
+    router_dtype = torch.float
 
     @classmethod
     def text_model_class(cls):

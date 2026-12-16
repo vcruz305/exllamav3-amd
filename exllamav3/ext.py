@@ -213,7 +213,8 @@ if torch.version.hip:
         if _nt is not None:
             def _wrap_norm(tr_fn, fb_fn):
                 def f(*args, **kwargs):
-                    if tr_fn(*args, **kwargs) is False:
+                    # The ROCm device guard may have run after this wrapper was installed.
+                    if os.environ.get("EXL3_TRITON_NORM", "1") == "0" or tr_fn(*args, **kwargs) is False:
                         return fb_fn(*args, **kwargs)
                 return f
             for _name in ('rms_norm', 'rms_norm_res_in', 'gated_rms_norm'):

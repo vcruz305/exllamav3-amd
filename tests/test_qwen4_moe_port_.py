@@ -5,7 +5,7 @@ test_config_parse_cpu.py + test_ngram_codec_golden_cpu.py + test_ngram_source_cp
 ported 2026-12-11. All expected values and the golden vectors (tests/fixtures/qwen4_moe_port/,
 written by the fork's tools/make_sage_golden.py from sage_exl3.qwen4_35b_a3b) are VERBATIM from the
 fork; both the 128-wide (qwen4_moe) and 160-wide (Flash-Next) golden cases are kept. Only harness
-bits were adapted: the fork's _stubs module is installed inline below, and fixture paths point at
+bits were adapted: the fork's _stubs module is installed by a shared helper, and fixture paths point at
 tests/fixtures/qwen4_moe_port/. The trailing '_' marks this file GPU-free.
 """
 
@@ -20,71 +20,9 @@ import torch
 from safetensors.torch import save_file
 
 
-# --- fork tests/qwen4_moe/_stubs.py, inlined (CPU-only import shims) ---------------------------------------------
-# exllamav3 imports its compiled extension (``exllamav3.ext``) and ``triton`` while the package is being imported.
-# Without CUDA the extension cannot be built, and the code under test (config parsing, the n-gram codec and hash
-# reference, the GDN norm's torch path) never calls into it. So on a CPU-only host, ``exllamav3.ext`` is stubbed,
-# and ``triton`` is stubbed only when it is not importable. On a CUDA host nothing is stubbed, so a missing real
-# module fails loudly.
+from _amd_port_stubs import install_stubs
 
-import importlib.util
-import sys
-import types
-
-
-class _Sink:
-    """Attribute and call sink: module-level references resolve; calls return another sink."""
-
-    def __getattr__(self, name):
-        return _sink_attr(name)
-
-    def __call__(self, *args, **kwargs):
-        return _Sink()
-
-    def __iter__(self):
-        return iter(())
-
-
-def _sink_attr(name):
-    if name.startswith("__"):
-        raise AttributeError(name)
-    return _Sink()
-
-
-def _identity_decorator(*args, **kwargs):
-    # @triton.jit and @triton.autotune(...) are both identity decorators for import purposes
-    if len(args) == 1 and callable(args[0]) and not kwargs:
-        return args[0]
-    return lambda fn: fn
-
-
-def _stub_module(name, attrs):
-    mod = types.ModuleType(name)
-    mod.__dict__.update(attrs)
-    setattr(mod, "__getattr__", _sink_attr)  # PEP 562 module __getattr__
-    return mod
-
-def _absent(name):
-    # sys.modules first: find_spec() raises for a stand-in that was installed without a __spec__
-    return name not in sys.modules and importlib.util.find_spec(name) is None
-
-
-def _install_stubs():
-    """Install the stand-ins this host needs. Returns the names installed (for the test receipt)."""
-    installed = []
-    if not torch.cuda.is_available() and "exllamav3.ext" not in sys.modules:
-        sys.modules["exllamav3.ext"] = _stub_module("exllamav3.ext", {"exllamav3_ext": _Sink()})
-        installed.append("exllamav3.ext")
-    if _absent("triton"):
-        language = _stub_module("triton.language", {})
-        sys.modules["triton"] = _stub_module("triton", {"jit": _identity_decorator,
-                                                        "autotune": _identity_decorator, "language": language})
-        sys.modules["triton.language"] = language
-        installed.append("triton")
-    return installed
-
-
-_install_stubs()  # CPU hosts have no exllamav3_ext / triton; see the stub block above
+install_stubs()
 
 from exllamav3.architecture.architectures import ARCHITECTURES  # noqa: E402
 from exllamav3.architecture.qwen4_exp import Qwen4ExpConfig, Qwen4ExpModel  # noqa: E402
@@ -123,6 +61,8 @@ def test_architecture_registered_and_qwen4_exp_untouched():
     assert moe["config_class"] is Qwen4MoeConfig
     assert moe["model_class"] is Qwen4MoeModel
     assert ARCHITECTURES["Qwen4ExpForConditionalGeneration"]["model_class"] is Qwen4ExpModel
+    assert Qwen4ExpConfig.router_dtype == torch.half
+    assert Qwen4MoeConfig.router_dtype == torch.float
     assert Qwen4ExpConfig.text_model_class() is Qwen4ExpModel
     assert Qwen4MoeConfig.text_model_class() is Qwen4MoeModel
 
@@ -751,7 +691,7 @@ def test_hip_route_capture_safe(monkeypatch):
         monkeypatch.delenv(k, raising = False)
     def mlp(**over):
         d = dict(tp_mode = None, act_limit = 0, support_hip_mk = True,
-                 support_hip_mk_prefill = True, support_hip_grouped = False,
+                 support_hip_mk_prefill = True, support_hip_grouped = False, support_hip_prefill = False,
                  num_local_experts = None, num_experts = 128)
         d.update(over)
         return SimpleNamespace(**d)
@@ -770,6 +710,7 @@ def test_hip_route_capture_safe(monkeypatch):
     monkeypatch.setattr(_bsmlp_mod, "_hip_prefill_rows_eligible", lambda r: False)
     monkeypatch.setenv("EXL3_HIP_GROUPED_MOE_MULTIROW", "0")
     assert not safe(mlp(), 4)
+    assert not safe(mlp(support_hip_grouped=True, support_hip_mk=False), 4)
     assert safe(mlp(), 1)
     # global kill-switches and non-replicable routes never capture
     assert safe(mlp(tp_mode = "tp"), 1) is False
@@ -813,3 +754,17 @@ def test_block_graph_export_tap_decline(monkeypatch):
     assert r.slot_key(torch.zeros(1), {"export_attn_input_layers": {20},
                                        "layer_instance": 1}) is None
     assert r.stats["declines"]["export_tap"] == 1
+
+@pytest.mark.parametrize("k", [0, 33, 257])
+def test_grouped_rejects_unsupported_topk(k):
+    assert not _route_ok(mode="1", num_experts_per_tok=k)
+
+
+@pytest.mark.parametrize("k", [8, 10, 16, 32])
+def test_grouped_prefill_workspace_tracks_topk(k):
+    from types import SimpleNamespace
+    m = SimpleNamespace(num_experts_per_tok=k, hip_prefill_buffers=None, device=torch.device("cpu"),
+                        hidden_size=128, intermediate_size_padded=128, num_experts=64,
+                        num_local_experts=64)
+    buffers = _bsmlp_mod.BlockSparseMLP._ensure_hip_prefill_buffers(m, 2)
+    assert buffers.expert_chunks.numel() == m.num_experts * (2048 // 16) * k

@@ -9,37 +9,13 @@ library now pins them at the first CUDA device use. The seam below is pure Pytho
 
 import pytest
 
-import importlib.util
 import os
-import sys
 import types
+import torch
 
+from _amd_port_stubs import install_stubs
 
-class _Sink:
-    """Attribute and call sink: module-level references resolve; calls return another sink."""
-    def __call__(self, *args, **kwargs):
-        return _Sink()
-    def __getattr__(self, name):
-        if name.startswith("__"):
-            raise AttributeError(name)
-        return _Sink()
-    def __iter__(self):
-        return iter(())
-
-
-def _stub_module(name, attrs = None):
-    mod = types.ModuleType(name)
-    mod.__spec__ = importlib.util.spec_from_loader(name, loader = None)
-    if attrs:
-        mod.__dict__.update(attrs)
-    sys.modules[name] = mod
-    return mod
-
-# CPU-only host shim, same pattern as tests/test_dflash2_port_.py: stub exllamav3.ext so the
-# package import completes without the compiled extension (which needs libamdhip64). The
-# guard seam itself is pure Python and never calls into the extension.
-if "exllamav3.ext" not in sys.modules:
-    _stub_module("exllamav3.ext", {"exllamav3_ext": _Sink()})
+install_stubs()
 
 import exllamav3  # noqa: E402
 
@@ -81,6 +57,8 @@ def test_other_arches_untouched():
 
 
 def test_apply_writes_env_and_restores_allocator(monkeypatch):
+    for key in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF"):
+        monkeypatch.delenv(key, raising=False)
     seen = []
     monkeypatch.setattr(exllamav3, "_set_expandable_segments", lambda enable: seen.append(enable))
     for key in PINS:
@@ -107,29 +85,41 @@ def test_non_gfx1201_leaves_env_alone(monkeypatch):
     assert all(key not in os.environ for key in PINS)
 
 
-def test_wrapped_is_available_no_recursion_and_forces_trio(monkeypatch):
-    # Regression: the guard must call the ORIGINAL torch.cuda entries (saved before
-    # patching) and stay re-entrancy guarded — calling the wrapped entries from inside
-    # recursed (_maybe_apply -> is_available -> _guarded_avail -> _maybe_apply -> ...)
-    # until RecursionError, killing every import-exllamav3 CUDA path on gfx1201.
-    import os
-    import torch
+def test_lazy_guard_on_mixed_host(monkeypatch):
+    # Even with Strix Halo first, all process-wide pins have to be in place.
+    queued, setters = [], []
+    for key in PINS + ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(torch.version, "hip", "mock", raising=False)
+    monkeypatch.setattr(torch.cuda, "_lazy_call", queued.append)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda i: types.SimpleNamespace(
+        gcnArchName=("gfx1151", "gfx1201:smem")[i]))
+    monkeypatch.setattr(exllamav3, "_set_expandable_segments", setters.append)
+    avail = torch.cuda.is_available
+    exllamav3._install_gfx1201_guard()
+    assert torch.cuda.is_available is avail
+    assert len(queued) == 1 and not setters
+    queued[0]()
+    assert setters == [False]
+    assert all(os.environ[k] == "0" for k in PINS)
 
+
+def test_non_hip_skips_registration(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "_lazy_call", lambda f: pytest.fail("CPU/CUDA guard"))
+    exllamav3._install_gfx1201_guard()
+
+
+@pytest.mark.parametrize("setting", ["PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF",
+                                      "PYTORCH_HIP_ALLOC_CONF", "EXL3_EXPANDABLE_SEGMENTS"])
+def test_explicit_allocator_choice(monkeypatch, setting):
+    setters = []
     for key in PINS:
-        monkeypatch.delenv(key, raising = False)
-    monkeypatch.setattr(torch.version, "hip", "fake-hip", raising = False)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(exllamav3, "_orig_avail", lambda *a, **k: True)
-    monkeypatch.setattr(exllamav3, "_orig_props",
-                        lambda dev = None: types.SimpleNamespace(gcnArchName = "gfx1201:smem"))
-    monkeypatch.setattr(exllamav3, "_set_expandable_segments", lambda enable: None)
-
-    wrapped = torch.cuda.is_available  # patched by exllamav3 at import
-
-    assert wrapped() is True  # (a) no RecursionError through the wrapped entry
-    # (b) the trio was forced off in os.environ
-    assert all(os.environ.get(key) == "0" for key in PINS)
-
-    assert wrapped() is True  # (c) second call is a no-op
-    assert all(os.environ.get(key) == "0" for key in PINS)
-    assert exllamav3._guard_active is False
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(setting, "1" if setting in PINS else "expandable_segments:True")
+    monkeypatch.setattr(exllamav3, "_set_expandable_segments", setters.append)
+    exllamav3._apply_gfx1201_pins("gfx1201")
+    assert not setters
+    assert os.environ["EXL3_TRITON_NORM"] == "0"
+    assert os.environ["EXL3_GR_TRITON"] == "0"

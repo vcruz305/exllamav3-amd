@@ -2,6 +2,10 @@ import pytest
 import torch
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "nogpu: runs without a GPU")
+
+
 @pytest.fixture(autouse = True)
 def _restore_current_cuda_device():
     # Several test modules pin tensors to "cuda:0" but launch Triton kernels on the *current* device,

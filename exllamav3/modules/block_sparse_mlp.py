@@ -52,6 +52,9 @@ def _hip_moe_grouped_route_ok(mode, hidden_size, intermediate_size_padded, num_e
     no trimmed downs, no no_reconstruct. This function adds the knob semantics, the
     Qwen4 envelope (auto) and the per-expert bitrate eligibility (3..8, mul1, not mcg).
     """
+    # The native weighted reduction tracks selected experts in a 32-bit mask.
+    if not 1 <= num_experts_per_tok <= min(num_experts, 32):
+        return False
     if not generic_ok or mode == "0" or not expert_ks:
         return False
     if not all(3 <= k <= 8 for k in expert_ks) or not all(expert_mul1) or any(expert_mcg):
@@ -225,7 +228,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         interm_dtype: torch.dtype = None,
         interm_div: float = 1.0,
         router_type: str = "std",
-        router_dtype: torch.dtype = torch.half,
         routing_gate: Linear | None = None,
         shared_gate: Linear | None = None,
         routed_scaling_factor: float | None = None,
@@ -248,7 +250,8 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         frange_dim: int = 0,
         gate_up_interleaved: bool = False,
         alt_residual_channel: bool = False,
-        qbits_key: str = "bits"
+        qbits_key: str = "bits",
+        router_dtype: torch.dtype = torch.half,
     ):
         super().__init__(config, key, None)
 
@@ -627,7 +630,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 device, (assignments,), torch.long, f"moe_gfx12_pf_inverse_a{assignments}"),
             expert_chunks = g_tensor_cache.get(
                 device,
-                (E_local * (_HIP_PREFILL_MAX_EXPERT_ROWS // 16),),
+                (E_local * (_HIP_PREFILL_MAX_ROWS // 16) * top_k,),
                 torch.int,
                 f"moe_gfx12_pf_chunks_e{E_local}",
             ),
@@ -780,6 +783,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         mk_shape_ok = (
             hip_grouped_device and self.is_quantized and
             self.gated and self.activation_fn == "silu" and
+            self.latent_in is None and self.latent_out is None and
             self.hidden_size % 128 == 0 and self.intermediate_size_padded % 128 == 0 and
             self.interm_dtype == torch.half and
             self.act_limit == 0 and self.tp_mode is None and not self.hip_grouped_lora_blocked and
@@ -789,7 +793,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             not self.config.infer_params.no_reconstruct
         )
         if (
-            not self.support_hip_mk and hasattr(ext, "exl3_moe_mk") and
+            mk_shape_ok and not self.support_hip_mk and hasattr(ext, "exl3_moe_mk") and
             _hip_moe_grouped_route_ok(
                 _hip_moe_grouped_mode(), self.hidden_size, self.intermediate_size_padded,
                 self.num_experts, self.num_experts_per_tok,
@@ -1301,7 +1305,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         if os.environ.get("EXL3_HIP_GROUPED_MOE", "1") == "0" or \
                 os.environ.get("EXL3_GEMV", "1") == "0":
             return False
-        if self.support_hip_mk and _hip_grouped_rows_eligible(rows) and \
+        if (self.support_hip_mk or self.support_hip_grouped) and _hip_grouped_rows_eligible(rows) and \
                 (rows == 1 or os.environ.get("EXL3_HIP_GROUPED_MOE_MULTIROW", "1") != "0"):
             return True
         if self.support_hip_mk_prefill and \
@@ -1309,8 +1313,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 _hip_prefill_rows_eligible(rows) and \
                 os.environ.get("EXL3_HIP_GROUPED_MOE_PREFILL", "1") != "0":
             return True
-        if self.support_hip_grouped and _hip_grouped_rows_eligible(rows):
-            return True
+        if self.support_hip_prefill and _hip_prefill_rows_eligible(rows) and \
+                os.environ.get("EXL3_HIP_GROUPED_MOE_PREFILL", "1") != "0":
+            return self.num_local_experts == self.num_experts or (
+                self.cpu_split_first is not None and self.routing_first == 0 and
+                self.num_local_experts == self.cpu_split_first and
+                os.environ.get("EXL3_HIP_GROUPED_SPLIT", "1") != "0")
         return False
 
 

@@ -60,36 +60,39 @@ def _apply_gfx1201_pins(arch: str, environ: dict = None):
     forced, warned = _gfx1201_guard(arch, environ if environ is not None else os.environ)
     for key, value in forced.items():
         os.environ[key] = value
-    if forced:
-        # The allocator was already switched on at import time; undo it now.
+    # Other pins must not override an explicit allocator choice.
+    if "EXL3_EXPANDABLE_SEGMENTS" in forced and not _allocator_configured():
         _set_expandable_segments(False)
-        _default_allocator_settings()
     return forced, warned
 
 
-def _device_arch():
-    """gcnArchName of the current CUDA device, with the ISA suffix stripped."""
-    props = _orig_props(torch.cuda.current_device())
-    return getattr(props, "gcnArchName", "").split(":", 1)[0]
+def _allocator_configured():
+    return any(k in os.environ for k in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF",
+                                         "PYTORCH_HIP_ALLOC_CONF"))
 
 
-def _maybe_apply_gfx1201_pins():
-    # gcnArchName is ROCm-only; on CUDA torch it is absent, and the pins do not apply.
-    # Calls the ORIGINAL torch.cuda entries (saved below, before patching) and stays
-    # re-entrancy guarded: routing through the wrapped entries from inside the guard
-    # recursed (_maybe_apply -> is_available -> _guarded_avail -> _maybe_apply -> ...).
-    global _guard_active
-    if _guard_active or not torch.version.hip:
+def _apply_visible_gfx1201_pins():
+    # The allocator and both environment switches are process-wide. A mixed host
+    # needs the safe defaults even when the R9700 is not the current device.
+    for index in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(index)
+        arch = getattr(props, "gcnArchName", "").split(":", 1)[0]
+        if arch == "gfx1201":
+            _apply_gfx1201_pins(arch)
+            break
+
+
+def _install_gfx1201_guard():
+    if not torch.version.hip:
         return
-    _guard_active = True
-    try:
-        if _orig_avail():
-            _apply_gfx1201_pins(_device_arch())
-    except Exception:
-        # A failed arch probe must never break the first real CUDA use.
-        pass
-    finally:
-        _guard_active = False
+    # PyTorch drains this queue once during initialization, or runs the
+    # callback now if already initialized. Never replace torch.cuda functions
+    # or turn a mere availability check into a device initialization.
+    enqueue = getattr(torch.cuda, "_lazy_call", None)
+    if enqueue is not None:
+        enqueue(_apply_visible_gfx1201_pins)
+    elif torch.cuda.is_available():
+        _apply_visible_gfx1201_pins()
 
 
 def _set_expandable_segments(enable: bool):
@@ -114,43 +117,14 @@ def _default_allocator_settings():
     Skipped on Windows (virtual-memory API support is uneven there) and on torch builds that
     reject the option.
     """
-    if "PYTORCH_CUDA_ALLOC_CONF" in os.environ or sys.platform == "win32":
+    if _allocator_configured() or sys.platform == "win32":
         return
     if os.environ.get("EXL3_EXPANDABLE_SEGMENTS", "1") == "0":
         return
     _set_expandable_segments(True)
 
-# Applied at import time (upstream behavior). On a gfx1201 device the first CUDA use
-# re-pins this off before any real allocation — see _apply_gfx1201_pins.
 _default_allocator_settings()
-
-
-# First CUDA device use runs the guard (above). Patched here, before the submodules load, so
-# every later cuda:0 allocation, tensor pin or device-property call goes through it.
-_orig_init = torch.cuda._lazy_init
-_orig_avail = torch.cuda.is_available
-_orig_props = torch.cuda.get_device_properties
-_guard_active = False
-
-
-def _guarded_init(*args, **kwargs):
-    _maybe_apply_gfx1201_pins()
-    return _orig_init(*args, **kwargs)
-
-
-def _guarded_avail(*args, **kwargs):
-    _maybe_apply_gfx1201_pins()
-    return _orig_avail(*args, **kwargs)
-
-
-def _guarded_props(device=None, *args, **kwargs):
-    _maybe_apply_gfx1201_pins()
-    return _orig_props(device, *args, **kwargs)
-
-
-torch.cuda._lazy_init = _guarded_init
-torch.cuda.is_available = _guarded_avail
-torch.cuda.get_device_properties = _guarded_props
+_install_gfx1201_guard()
 
 from .model.config import Config
 from .model.model import Model

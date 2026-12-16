@@ -37,6 +37,7 @@ from .qwen4_exp_mtp import Qwen4ExpMTPModel
 
 class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
     arch_string = "Qwen4ExpForConditionalGeneration"
+    router_dtype = torch.half
 
     @classmethod
     def text_model_class(cls):
@@ -210,7 +211,7 @@ def build_qwen4_block(
             key_routing_gate = "gate",
             key_shared_gate = "shared_expert_gate",
             # fp32 router logits: qwen4's top-8-of-256 margins fall below fp16 resolution
-            router_dtype = torch.float,
+            router_dtype = config.router_dtype,
             transpose_fused_weights = False,
             qmap = "block.mlp",
             qbits_key = qbits_key,
